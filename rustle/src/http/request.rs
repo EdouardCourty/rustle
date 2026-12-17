@@ -158,7 +158,7 @@ impl RequestHead {
                 close |= contains_token(h.value, "close");
                 conn_upgrade |= contains_token(h.value, "upgrade");
             } else if h.name.eq_ignore_ascii_case("expect") {
-                expect_continue |= h.value.trim_ascii().eq_ignore_ascii_case(b"100-continue");
+                expect_continue |= is_100_continue(h.value);
             } else if h.name.eq_ignore_ascii_case("upgrade") {
                 upgrade_ws |= contains_token(h.value, "websocket");
             }
@@ -212,6 +212,11 @@ fn span_of(buf: &[u8], s: &[u8]) -> Span {
         start,
         end: start + s.len(),
     }
+}
+
+/// `Expect: 100-continue` (the only expectation defined, RFC 9110 §10.1.1).
+pub(crate) fn is_100_continue(value: &[u8]) -> bool {
+    value.trim_ascii().eq_ignore_ascii_case(b"100-continue")
 }
 
 pub(super) fn contains_token(value: &[u8], token: &str) -> bool {

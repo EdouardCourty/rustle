@@ -13,7 +13,8 @@ use crate::accesslog::TargetMode;
 use crate::config::Config;
 use crate::dns::DnsCache;
 use crate::http::{
-    HeadError, RequestHead, RespError, ResponseHead, Span, Target, read_response_head,
+    HeadError, MAX_INFORMATIONAL_RESPONSES, RequestHead, RespError, ResponseHead, Span, Target,
+    force_close, is_informational, read_response_head, read_response_head_timed,
 };
 use crate::policy::DestPolicy;
 use crate::relay;
@@ -109,10 +110,7 @@ pub(super) async fn http<C: ClientStream>(
     // pooled connection that died while idle is retried once on a fresh
     // one (safe: no response byte has reached the client at that point).
     let mut attempt = 0;
-    let mut close_after;
-    let mut upload_complete;
-    let mut sent: u64;
-    let (mut up, _from_pool, mut rhead) = loop {
+    let (mut up, mut rhead, upload) = loop {
         attempt += 1;
         let (mut up, from_pool) = match pool.take(key) {
             Some(s) => (s, true),
@@ -154,94 +152,39 @@ pub(super) async fn http<C: ClientStream>(
             && !head.chunked
             && head.content_length.unwrap_or(0) as usize == buf.len().saturating_sub(head.raw_len);
 
-        let mut ctx = UpWriteCtx {
-            idle,
-            max_request_body: cfg.http.max_request_body_bytes,
-            body_rejected: false,
-            bad_request: false,
-            client_gone: false,
-            close_after: false,
-            sent: 0,
-            complete: false,
-            rewrite_buf,
-        };
-        if head.expect_continue
-            && (head.chunked
-                || head.content_length.unwrap_or(0) > (buf.len() - head.raw_len) as u64)
-        {
-            let result = {
-                let (mut cr, mut cw) = tokio::io::split(&mut *client);
-                let (mut ur, uw) = up.split();
-                let (upload_timer, mut response_timer) = relay::IdleTimer::pair(idle);
-                let mut uw = relay::ProgressWriter {
-                    inner: uw,
-                    timer: upload_timer,
-                };
-                let upload = forward_request(&mut cr, &mut uw, buf, head, origin_span, &mut ctx);
-                let response = read_continue_final(
-                    &mut ur,
-                    &mut cw,
-                    resp_buf,
-                    max_head,
-                    idle,
-                    &mut response_timer,
-                );
-                tokio::pin!(upload);
-                tokio::pin!(response);
-                let result = tokio::select! {
-                    r = &mut response => Some((r, false)),
-                    ok = &mut upload => if ok {
-                        Some((response.as_mut().await, true))
-                    } else { None },
-                };
-                result
-            };
-            let response_timed_out = matches!(&result, Some((Err(RespError::Head(HeadError::Io(e))), _)) if e.kind() == std::io::ErrorKind::TimedOut);
-            if let Some((Ok(mut h), finished)) = result {
-                let complete = finished && ctx.complete;
-                upload_complete = complete;
-                // Cancellation leaves request framing incomplete on both sockets.
-                close_after = !complete || ctx.close_after;
-                sent = ctx.sent;
-                h.keep_alive &= complete;
-                break (up, from_pool, h);
-            }
-            if response_timed_out {
-                log_fail(504, Some("no-response"));
-                super::reply(client, RESP_504).await;
-            } else if ctx.body_rejected {
-                log_fail(413, None);
-                super::reply(client, RESP_413).await;
-            } else if ctx.bad_request {
-                log_fail(400, Some("chunked"));
-                super::reply(client, super::RESP_400).await;
-            } else if ctx.client_gone {
-                log_fail(400, Some("body-incomplete"));
-            } else {
-                log_fail(502, Some("no-response"));
-                super::reply(client, RESP_502).await;
+        let mut ctx = UpWriteCtx::new(idle, cfg.http.max_request_body_bytes, rewrite_buf);
+        if head.expect_continue && !body_buffered(head, buf) {
+            // Not replayable (body still to come): no retry on this path.
+            let result = forward_with_continue(
+                client,
+                &mut up,
+                buf,
+                head,
+                origin_span,
+                &mut ctx,
+                resp_buf,
+                max_head,
+            )
+            .await;
+            match result {
+                Some((Ok(h), upload_finished)) => break (up, h, ctx.upload(upload_finished)),
+                Some((Err(e), _)) if e.is_timeout() => {
+                    log_fail(504, Some("no-response"));
+                    super::reply(client, RESP_504).await;
+                }
+                _ => {
+                    if !reply_client_body_error(client, &ctx, &log_fail).await {
+                        log_fail(502, Some("no-response"));
+                        super::reply(client, RESP_502).await;
+                    }
+                }
             }
             return false;
         }
-        let forwarded = forward_request(client, &mut up, buf, head, origin_span, &mut ctx).await;
-        upload_complete = ctx.complete;
-        close_after = ctx.close_after || !ctx.complete;
-        sent = ctx.sent;
-        if !forwarded {
+        if !forward_request(client, &mut up, buf, head, origin_span, &mut ctx).await {
             // Body over budget: answer 413 and drop (the client may still
             // be uploading — the close aborts it, like nginx does).
-            if ctx.body_rejected {
-                log_fail(413, None);
-                super::reply(client, RESP_413).await;
-                return false;
-            }
-            if ctx.bad_request {
-                log_fail(400, Some("chunked"));
-                super::reply(client, super::RESP_400).await;
-                return false;
-            }
-            if ctx.client_gone {
-                log_fail(400, Some("body-incomplete"));
+            if reply_client_body_error(client, &ctx, &log_fail).await {
                 return false;
             }
             // Upstream write failed: a pooled socket that died while idle
@@ -255,10 +198,7 @@ pub(super) async fn http<C: ClientStream>(
         }
         // The idle timeout is applied per read inside read_response_head.
         match split_timeout(read_response_head(&mut up, resp_buf, max_head, idle, &[]).await) {
-            Ok(Ok(mut h)) => {
-                h.keep_alive &= ctx.complete;
-                break (up, from_pool, h);
-            }
+            Ok(Ok(h)) => break (up, h, ctx.upload(true)),
             // B6: retry once on ANY I/O failure of a pooled socket — clean
             // EOF or RST — as long as the request is replayable (B7).
             Ok(Err(RespError::Head(HeadError::Io(_))))
@@ -282,6 +222,11 @@ pub(super) async fn http<C: ClientStream>(
             }
         }
     };
+    let Upload {
+        sent,
+        complete,
+        close_after,
+    } = upload;
 
     // B2: informational responses (1xx — e.g. `100 Continue`) are not
     // final. Forward each verbatim and re-read the real head on the same
@@ -292,7 +237,7 @@ pub(super) async fn http<C: ClientStream>(
             break;
         }
         hops += 1;
-        if hops > crate::http::MAX_INFORMATIONAL_RESPONSES {
+        if hops > MAX_INFORMATIONAL_RESPONSES {
             return false;
         }
         if relay::write_flush(client, &resp_buf[..rhead.raw_len])
@@ -314,20 +259,11 @@ pub(super) async fn http<C: ClientStream>(
     // Body end: Content-Length, zero for HEAD/204/304 (B5: case-insensitive
     // and chunked must not override a declared zero body), chunked framing,
     // or unknown (then: relay until EOF, no pooling).
-    rhead.keep_alive &= upload_complete;
+    // An incomplete upload leaves the request framing broken on both sides:
+    // never pooled, and the client is told the connection closes.
+    rhead.keep_alive &= complete;
     if close_after {
-        rewrite_buf.clear();
-        for line in resp_buf[..rhead.raw_len - 2].split_inclusive(|&b| b == b'\n') {
-            let name = line.split(|&b| b == b':').next().unwrap_or_default();
-            if !name.eq_ignore_ascii_case(b"connection")
-                && !name.eq_ignore_ascii_case(b"keep-alive")
-            {
-                rewrite_buf.extend_from_slice(line);
-            }
-        }
-        rewrite_buf.extend_from_slice(b"Connection: close\r\n\r\n");
-        resp_buf.splice(..rhead.raw_len, rewrite_buf.iter().copied());
-        rhead.raw_len = rewrite_buf.len();
+        force_close(resp_buf, &mut rhead, rewrite_buf);
     }
     let zero_body = rhead.no_body_status || head.method.slice(buf).eq_ignore_ascii_case(b"HEAD");
     let body_left = if zero_body {
@@ -478,8 +414,77 @@ struct UpWriteCtx<'a> {
     close_after: bool,
     /// Request body bytes forwarded (access log).
     sent: u64,
+    /// The whole declared body reached the upstream.
     complete: bool,
     rewrite_buf: &'a mut Vec<u8>,
+}
+
+impl<'a> UpWriteCtx<'a> {
+    fn new(idle: Duration, max_request_body: u64, rewrite_buf: &'a mut Vec<u8>) -> Self {
+        Self {
+            idle,
+            max_request_body,
+            body_rejected: false,
+            bad_request: false,
+            client_gone: false,
+            close_after: false,
+            sent: 0,
+            complete: false,
+            rewrite_buf,
+        }
+    }
+
+    /// Upload outcome once a final response head arrived; `finished` is
+    /// false when the response came before the upload ended.
+    fn upload(&self, finished: bool) -> Upload {
+        let complete = finished && self.complete;
+        Upload {
+            sent: self.sent,
+            complete,
+            close_after: self.close_after || !complete,
+        }
+    }
+}
+
+/// What the request upload left for the response stage.
+struct Upload {
+    /// Request body bytes forwarded (access log).
+    sent: u64,
+    /// The whole body was forwarded: the upstream socket may be pooled.
+    complete: bool,
+    /// The client connection closes after this response.
+    close_after: bool,
+}
+
+/// Answers an upload that failed because of the client: 413 over budget,
+/// 400 bad chunked framing, nothing when the client went away. False when
+/// the failure is not the client's (upstream write or read).
+async fn reply_client_body_error<C: ClientStream>(
+    client: &mut C,
+    ctx: &UpWriteCtx<'_>,
+    log_fail: &impl Fn(u16, Option<&str>),
+) -> bool {
+    let (status, reason, resp) = if ctx.body_rejected {
+        (413, None, Some(RESP_413))
+    } else if ctx.bad_request {
+        (400, Some("chunked"), Some(super::RESP_400))
+    } else if ctx.client_gone {
+        (400, Some("body-incomplete"), None)
+    } else {
+        return false;
+    };
+    log_fail(status, reason);
+    if let Some(resp) = resp {
+        super::reply(client, resp).await;
+    }
+    true
+}
+
+/// The whole declared body (Content-Length, 0 when absent) arrived with
+/// the head. Never true of a chunked body still being read.
+fn body_buffered(head: &RequestHead, buf: &[u8]) -> bool {
+    !head.chunked
+        && head.content_length.unwrap_or(0) as usize <= buf.len().saturating_sub(head.raw_len)
 }
 
 async fn forward_request<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -779,16 +784,52 @@ fn split_timeout(
     r: Result<ResponseHead, RespError>,
 ) -> Result<Result<ResponseHead, RespError>, ()> {
     match r {
-        Err(RespError::Head(HeadError::Io(ref io)))
-            if io.kind() == std::io::ErrorKind::TimedOut =>
-        {
-            Err(())
-        }
+        Err(e) if e.is_timeout() => Err(()),
         r => Ok(r),
     }
 }
 
-async fn read_continue_final<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+/// `Expect: 100-continue` with a body still to come: the upload and the
+/// response head read run concurrently, so the origin's `100 Continue`
+/// (relayed to the client) or an early final answer is seen while the body
+/// is in flight. Upload progress keeps the response deadline alive.
+/// Returns the final head and whether the upload finished; `None` when the
+/// upload failed first (the reason is in `ctx`).
+#[allow(clippy::too_many_arguments)]
+async fn forward_with_continue<C: ClientStream>(
+    client: &mut C,
+    up: &mut TcpStream,
+    buf: &[u8],
+    head: &RequestHead,
+    origin: Span,
+    ctx: &mut UpWriteCtx<'_>,
+    resp_buf: &mut Vec<u8>,
+    max_head: usize,
+) -> Option<(Result<ResponseHead, RespError>, bool)> {
+    let idle = ctx.idle;
+    let (mut client_r, mut client_w) = tokio::io::split(client);
+    let (mut up_r, up_w) = up.split();
+    let (upload_timer, mut response_timer) = relay::IdleTimer::pair(idle);
+    let mut up_w = relay::ProgressWriter::new(up_w, upload_timer);
+    let upload = forward_request(&mut client_r, &mut up_w, buf, head, origin, ctx);
+    let response = read_final_head(
+        &mut up_r,
+        &mut client_w,
+        resp_buf,
+        max_head,
+        idle,
+        &mut response_timer,
+    );
+    tokio::pin!(upload, response);
+    tokio::select! {
+        r = &mut response => Some((r, false)),
+        ok = &mut upload => if ok { Some((response.as_mut().await, true)) } else { None },
+    }
+}
+
+/// Reads the final response head, relaying each informational one to the
+/// client as it arrives (at most [`MAX_INFORMATIONAL_RESPONSES`]).
+async fn read_final_head<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     upstream: &mut R,
     client: &mut W,
     buf: &mut Vec<u8>,
@@ -796,28 +837,23 @@ async fn read_continue_final<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     idle: Duration,
     timer: &mut relay::IdleTimer,
 ) -> Result<ResponseHead, RespError> {
-    let mut head = crate::http::read_response_head_timed(upstream, buf, max, timer, &[]).await?;
-    for count in 0..=crate::http::MAX_INFORMATIONAL_RESPONSES {
-        if !(100..200).contains(&head.status) || head.status == 101 {
-            return Ok(head);
+    let mut head = read_response_head_timed(upstream, buf, max, timer, &[]).await?;
+    let mut relayed = 0;
+    while is_informational(head.status) {
+        if relayed == MAX_INFORMATIONAL_RESPONSES {
+            return Err(RespError::Head(HeadError::Invalid));
         }
-        if count == crate::http::MAX_INFORMATIONAL_RESPONSES {
-            break;
-        }
+        relayed += 1;
         if !matches!(
-            timeout(idle, async {
-                client.write_all(&buf[..head.raw_len]).await?;
-                client.flush().await
-            })
-            .await,
+            timeout(idle, relay::write_flush(client, &buf[..head.raw_len])).await,
             Ok(Ok(()))
         ) {
             return Err(RespError::Closed);
         }
         let residual = buf[head.raw_len..].to_vec();
-        head = crate::http::read_response_head_timed(upstream, buf, max, timer, &residual).await?;
+        head = read_response_head_timed(upstream, buf, max, timer, &residual).await?;
     }
-    Err(RespError::Head(HeadError::Invalid))
+    Ok(head)
 }
 
 #[cfg(test)]
@@ -843,17 +879,7 @@ mod tests {
             panic!("http target")
         };
         let mut scratch = Vec::new();
-        let mut ctx = UpWriteCtx {
-            idle: Duration::from_millis(20),
-            max_request_body: 0,
-            body_rejected: false,
-            bad_request: false,
-            client_gone: false,
-            close_after: false,
-            sent: 0,
-            complete: false,
-            rewrite_buf: &mut scratch,
-        };
+        let mut ctx = UpWriteCtx::new(Duration::from_millis(20), 0, &mut scratch);
         let mut upstream = tokio::io::sink();
         assert!(forward_request(&mut reader, &mut upstream, &buf, &head, origin, &mut ctx).await);
         assert!(!ctx.complete);

@@ -10,10 +10,10 @@ use tokio::net::{TcpListener, TcpStream};
 use anyhow::ensure;
 
 use super::matrix::split_echo;
-use crate::clients::http1::{self, default_auth, get, Client};
+use crate::clients::http1::{self, Client, default_auth, get};
 use crate::harness::origin::Wire;
-use crate::harness::{payload, Config, Env, Proxy};
-use crate::runner::{scenario, Scenario};
+use crate::harness::{Config, Env, Proxy, payload};
+use crate::runner::{Scenario, scenario};
 
 fn post_head(url: &str, extra: &str) -> Vec<u8> {
     format!(
@@ -152,9 +152,11 @@ async fn serve_expect_request(
     let (socket, _) = listener.accept().await?;
     let mut wire = Wire::new(socket);
     let head = wire.head().await?.unwrap();
-    ensure!(String::from_utf8_lossy(&head)
-        .to_ascii_lowercase()
-        .contains("expect: 100-continue"));
+    ensure!(
+        String::from_utf8_lossy(&head)
+            .to_ascii_lowercase()
+            .contains("expect: 100-continue")
+    );
     match decision {
         OriginDecision::Reject => {
             wire.s

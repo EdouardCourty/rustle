@@ -104,42 +104,45 @@ fn refusal(t: &str, http: u16, socks: Outcome) -> Access {
 }
 
 pub fn scenarios() -> Vec<Scenario> {
-    let mut v = vec![scenario(
-        "security/policy/hostname-tunnels-and-upgrade",
-        |env| async move {
-            let p = Proxy::start(Config::new().set("filter", "denied_hosts", "[\"localhost\"]"))
-                .await?;
-            let target = format!("localhost:{}", env.origin.v4.port());
-            for method in ["CONNECT", "GET"] {
-                let mut c = Client::plain(p.addr).await?;
-                let uri = if method == "CONNECT" {
-                    target.clone()
-                } else {
-                    format!("http://{target}/ws")
-                };
-                let extra = if method == "GET" {
-                    "Connection: Upgrade\r\nUpgrade: websocket\r\n"
-                } else {
-                    ""
-                };
-                c.roundtrip(
-                    &request(method, &uri, Some(&default_auth()), extra, b""),
-                    false,
-                )
-                .await?
-                .expect(403)?;
-            }
-            let mut h2 = h2c::connect(p.tls()).await?;
-            ensure!(
-                h2c::connect_tunnel(&mut h2, &target, Some(&default_auth()))
+    let mut v = vec![
+        scenario(
+            "security/policy/hostname-tunnels-and-upgrade",
+            |env| async move {
+                let p =
+                    Proxy::start(Config::new().set("filter", "denied_hosts", "[\"localhost\"]"))
+                        .await?;
+                let target = format!("localhost:{}", env.origin.v4.port());
+                for method in ["CONNECT", "GET"] {
+                    let mut c = Client::plain(p.addr).await?;
+                    let uri = if method == "CONNECT" {
+                        target.clone()
+                    } else {
+                        format!("http://{target}/ws")
+                    };
+                    let extra = if method == "GET" {
+                        "Connection: Upgrade\r\nUpgrade: websocket\r\n"
+                    } else {
+                        ""
+                    };
+                    c.roundtrip(
+                        &request(method, &uri, Some(&default_auth()), extra, b""),
+                        false,
+                    )
                     .await?
-                    .0
-                    == 403
-            );
-            p.finish().await
-        },
-    )
-    .quick()];
+                    .expect(403)?;
+                }
+                let mut h2 = h2c::connect(p.tls()).await?;
+                ensure!(
+                    h2c::connect_tunnel(&mut h2, &target, Some(&default_auth()))
+                        .await?
+                        .0
+                        == 403
+                );
+                p.finish().await
+            },
+        )
+        .quick(),
+    ];
 
     for t in ALL {
         v.push(

@@ -39,6 +39,35 @@ pub enum RespError {
     Closed,
 }
 
+impl RespError {
+    /// The idle timeout expired before the head was complete.
+    pub(crate) fn is_timeout(&self) -> bool {
+        matches!(self, RespError::Head(HeadError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
+    }
+}
+
+/// A non-final 1xx response (101 Switching Protocols is final).
+pub(crate) fn is_informational(status: u16) -> bool {
+    (100..200).contains(&status) && status != 101
+}
+
+/// Rewrites the head at the start of `buf` to announce `Connection: close`
+/// (any `Connection` / `Keep-Alive` header dropped), keeping the body bytes
+/// read after it. `scratch` is the connection's rewrite buffer.
+pub(crate) fn force_close(buf: &mut Vec<u8>, head: &mut ResponseHead, scratch: &mut Vec<u8>) {
+    scratch.clear();
+    // Header lines without the blank line that ends the head.
+    for line in buf[..head.raw_len - 2].split_inclusive(|&b| b == b'\n') {
+        let name = line.split(|&b| b == b':').next().unwrap_or_default();
+        if !name.eq_ignore_ascii_case(b"connection") && !name.eq_ignore_ascii_case(b"keep-alive") {
+            scratch.extend_from_slice(line);
+        }
+    }
+    scratch.extend_from_slice(b"Connection: close\r\n\r\n");
+    buf.splice(..head.raw_len, scratch.iter().copied());
+    head.raw_len = scratch.len();
+}
+
 /// Reads one response head from `sock` into `buf` (clearing it first).
 /// Same growth/read loop as the request-side `read_head`, but parses with
 /// `httparse::Response`. A clean EOF before any byte returns
@@ -134,4 +163,30 @@ pub(crate) async fn read_response_head_timed(
 
 fn err_timedout() -> std::io::Error {
     std::io::Error::from(std::io::ErrorKind::TimedOut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn force_close_replaces_connection_headers_and_keeps_the_body() {
+        let mut buf = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 4\r\nKeep-Alive: timeout=5\r\n\r\nbody".to_vec();
+        let raw_len = buf.len() - 4;
+        let mut head = ResponseHead {
+            raw_len,
+            status: 200,
+            content_length: Some(4),
+            keep_alive: true,
+            chunked: false,
+            no_body_status: false,
+        };
+        let mut scratch = Vec::new();
+        force_close(&mut buf, &mut head, &mut scratch);
+        assert_eq!(
+            buf,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+        );
+        assert_eq!(head.raw_len, buf.len() - 4);
+    }
 }

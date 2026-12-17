@@ -27,9 +27,11 @@ use tokio::time::timeout;
 
 use super::pipeline::{self, UpstreamError};
 use crate::accesslog::TargetMode;
-use crate::config::Config;
-use crate::http::{HeadError, RespError};
-use crate::relay::{IdleTimer, chunk_size};
+use crate::http::{
+    HeadError, MAX_INFORMATIONAL_RESPONSES, RespError, ResponseHead, is_100_continue,
+    is_informational, read_response_head_timed,
+};
+use crate::relay::{IdleTimer, ProgressWriter, chunk_size};
 
 /// Streams in flight per client connection.
 const MAX_CONCURRENT_STREAMS: u32 = 256;
@@ -408,6 +410,15 @@ async fn forward(ctx: &Ctx, req: Request<RecvStream>, mut respond: SendResponse<
         }
         reply(respond, status);
     };
+    // No usable response head: 504 on the idle timeout, 502 otherwise.
+    let fail_no_response = |respond: &mut SendResponse<Bytes>, e: &RespError| {
+        let status = if e.is_timeout() {
+            StatusCode::GATEWAY_TIMEOUT
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        fail(respond, status, Some("no-response"));
+    };
     if req.uri().scheme_str() != Some("http") {
         fail(&mut respond, StatusCode::BAD_REQUEST, Some("scheme"));
         return;
@@ -456,20 +467,20 @@ async fn forward(ctx: &Ctx, req: Request<RecvStream>, mut respond: SendResponse<
     // B7: only an idempotent request without body may be replayed on a
     // fresh connection (same rule as the HTTP/1 pipeline).
     let replayable = !has_body && (method_head || req.method() == Method::GET);
-    let expect_continue = req.headers().get(http::header::EXPECT).is_some_and(|v| {
-        v.as_bytes()
-            .trim_ascii()
-            .eq_ignore_ascii_case(b"100-continue")
-    });
+    let expect_continue = req
+        .headers()
+        .get(http::header::EXPECT)
+        .is_some_and(|v| is_100_continue(v.as_bytes()));
     let mut body = req.into_body();
 
     // Upstream: pooled socket (one retry on a stale one when the request
     // is replayable) or a fresh dial.
     let mut resp_buf: Vec<u8> = Vec::new();
+    let max_head = cfg.limits.max_header_bytes;
     let mut attempt = 0;
-    let mut sent: u64 = 0;
-    let mut upload_complete = true;
-    let (mut up, rhead) = loop {
+    // `upload_complete`: false when the origin answered before the whole
+    // body was sent (the upstream socket is not reusable then).
+    let (mut up, rhead, sent, upload_complete) = loop {
         attempt += 1;
         let (mut up, pooled) = match ctx.pool.take(&key) {
             Some(s) => (s, true),
@@ -493,54 +504,27 @@ async fn forward(ctx: &Ctx, req: Request<RecvStream>, mut respond: SendResponse<
             return;
         }
         if has_body && expect_continue {
-            let result = {
-                let (mut ur, uw) = up.split();
-                let (upload_timer, response_timer) = IdleTimer::pair(idle);
-                let mut uw = crate::relay::ProgressWriter {
-                    inner: uw,
-                    timer: upload_timer,
-                };
-                let sending = upload(&mut body, &mut uw, body_len, budget, idle);
-                let receiving = read_head_final(
-                    &mut ur,
-                    &mut resp_buf,
-                    cfg,
-                    idle,
-                    &mut respond,
-                    Some(response_timer),
-                );
-                tokio::pin!(sending);
-                tokio::pin!(receiving);
-                tokio::select! {
-                    result = &mut receiving => Some((result, None)),
-                    uploaded = &mut sending => match uploaded {
-                        Some(n) => Some((receiving.as_mut().await, Some(n))),
-                        None => None,
-                    }
-                }
-            };
+            let result = upload_with_continue(
+                &mut body,
+                &mut up,
+                body_len,
+                budget,
+                idle,
+                &mut resp_buf,
+                max_head,
+                &mut respond,
+            )
+            .await;
             match result {
-                Some((Ok(h), n)) => {
-                    upload_complete = n.is_some();
-                    sent = n.unwrap_or(0);
-                    break (up, h);
+                Some((Ok(h), uploaded)) => {
+                    break (up, h, uploaded.unwrap_or(0), uploaded.is_some());
                 }
-                Some((Err(RespError::Head(HeadError::Io(e))), _))
-                    if e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    fail(
-                        &mut respond,
-                        StatusCode::GATEWAY_TIMEOUT,
-                        Some("no-response"),
-                    );
-                    return;
-                }
-                _ => {
-                    fail(&mut respond, StatusCode::BAD_GATEWAY, Some("no-response"));
-                    return;
-                }
+                Some((Err(e), _)) => fail_no_response(&mut respond, &e),
+                None => fail(&mut respond, StatusCode::BAD_GATEWAY, Some("no-response")),
             }
+            return;
         }
+        let mut sent = 0;
         if has_body {
             match upload(&mut body, &mut up, body_len, budget, idle).await {
                 Some(n) => sent = n,
@@ -550,49 +534,22 @@ async fn forward(ctx: &Ctx, req: Request<RecvStream>, mut respond: SendResponse<
                 }
             }
         }
-        match read_head_final(&mut up, &mut resp_buf, cfg, idle, &mut respond, None).await {
-            Ok(h) => break (up, h),
-            Err(RespError::Head(HeadError::Io(e))) if e.kind() == std::io::ErrorKind::TimedOut => {
-                fail(
-                    &mut respond,
-                    StatusCode::GATEWAY_TIMEOUT,
-                    Some("no-response"),
-                );
-                return;
-            }
-            Err(RespError::Closed) | Err(RespError::Head(HeadError::Io(_)))
-                if pooled && attempt == 1 && replayable =>
+        let timer = IdleTimer::new(idle);
+        match read_head_final(&mut up, &mut resp_buf, max_head, &mut respond, timer).await {
+            Ok(h) => break (up, h, sent, true),
+            Err(e @ (RespError::Closed | RespError::Head(HeadError::Io(_))))
+                if !e.is_timeout() && pooled && attempt == 1 && replayable =>
             {
                 continue;
             }
-            Err(_) => {
-                fail(&mut respond, StatusCode::BAD_GATEWAY, Some("no-response"));
+            Err(e) => {
+                fail_no_response(&mut respond, &e);
                 return;
             }
         }
     };
 
-    // Response head -> h2 headers.
-    let mut resp = Response::new(());
-    *resp.status_mut() = StatusCode::from_u16(rhead.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    {
-        let mut headers = [httparse::EMPTY_HEADER; crate::http::MAX_HEADERS];
-        let mut r = httparse::Response::new(&mut headers);
-        let _ = r.parse(&resp_buf[..rhead.raw_len]);
-        for h in r.headers.iter() {
-            let lower = h.name.to_ascii_lowercase();
-            if DROP_RESP.contains(&lower.as_str()) || (rhead.chunked && lower == "content-length") {
-                continue;
-            }
-            if let (Ok(n), Ok(v)) = (
-                HeaderName::from_bytes(lower.as_bytes()),
-                HeaderValue::from_bytes(h.value),
-            ) {
-                resp.headers_mut().append(n, v);
-            }
-        }
-    }
-
+    let resp = h2_response(&resp_buf[..rhead.raw_len], rhead.status, rhead.chunked);
     let budget = cfg.http.max_response_body_bytes;
     let zero_body = rhead.no_body_status || method_head;
     if !zero_body && budget > 0 && rhead.content_length.is_some_and(|l| l > budget) {
@@ -728,51 +685,87 @@ async fn upload<W: tokio::io::AsyncWrite + Unpin>(
     }
 }
 
-/// Relay informational responses while reading the final head.
+/// `Expect: 100-continue`: the upload and the response head read run
+/// concurrently, so `100 Continue` (relayed as an h2 informational
+/// response) or an early final answer arrives while the body is in flight.
+/// Upload progress keeps the response deadline alive. Returns the final
+/// head and the body bytes sent (`None`: the response came first); `None`
+/// when the upload failed first.
+#[allow(clippy::too_many_arguments)]
+async fn upload_with_continue(
+    body: &mut RecvStream,
+    up: &mut TcpStream,
+    len: Option<u64>,
+    budget: u64,
+    idle: Duration,
+    resp_buf: &mut Vec<u8>,
+    max_head: usize,
+    respond: &mut SendResponse<Bytes>,
+) -> Option<(Result<ResponseHead, RespError>, Option<u64>)> {
+    let (mut up_r, up_w) = up.split();
+    let (upload_timer, response_timer) = IdleTimer::pair(idle);
+    let mut up_w = ProgressWriter::new(up_w, upload_timer);
+    let sending = upload(body, &mut up_w, len, budget, idle);
+    let receiving = read_head_final(&mut up_r, resp_buf, max_head, respond, response_timer);
+    tokio::pin!(sending, receiving);
+    tokio::select! {
+        r = &mut receiving => Some((r, None)),
+        sent = &mut sending => match sent {
+            Some(n) => Some((receiving.as_mut().await, Some(n))),
+            None => None,
+        },
+    }
+}
+
+/// Reads the final response head, relaying each informational one to the
+/// client as an h2 informational response (at most
+/// [`MAX_INFORMATIONAL_RESPONSES`]). `timer` bounds every read.
 async fn read_head_final<R: tokio::io::AsyncRead + Unpin>(
     up: &mut R,
     resp_buf: &mut Vec<u8>,
-    cfg: &Config,
-    idle: Duration,
+    max: usize,
     respond: &mut SendResponse<Bytes>,
-    timer: Option<IdleTimer>,
-) -> Result<crate::http::ResponseHead, RespError> {
-    let max = cfg.limits.max_header_bytes;
-    let mut timer = timer.unwrap_or_else(|| IdleTimer::new(idle));
-    // The idle timeout is applied per read inside read_response_head.
-    let mut h = crate::http::read_response_head_timed(up, resp_buf, max, &mut timer, &[]).await?;
-    for count in 0..=crate::http::MAX_INFORMATIONAL_RESPONSES {
-        if !(100..200).contains(&h.status) || h.status == 101 {
-            return Ok(h);
-        }
-        if count == crate::http::MAX_INFORMATIONAL_RESPONSES {
+    mut timer: IdleTimer,
+) -> Result<ResponseHead, RespError> {
+    let mut h = read_response_head_timed(up, resp_buf, max, &mut timer, &[]).await?;
+    let mut relayed = 0;
+    while is_informational(h.status) {
+        if relayed == MAX_INFORMATIONAL_RESPONSES {
             return Err(RespError::Head(HeadError::Invalid));
         }
-        let mut info = Response::new(());
-        *info.status_mut() = StatusCode::from_u16(h.status).map_err(|_| RespError::Closed)?;
-        let mut headers = [httparse::EMPTY_HEADER; crate::http::MAX_HEADERS];
-        let mut parsed = httparse::Response::new(&mut headers);
-        parsed
-            .parse(&resp_buf[..h.raw_len])
-            .map_err(|_| RespError::Closed)?;
-        for header in parsed.headers.iter() {
-            let name = header.name.to_ascii_lowercase();
-            if !DROP_RESP.contains(&name.as_str()) {
-                if let (Ok(n), Ok(v)) = (
-                    HeaderName::from_bytes(name.as_bytes()),
-                    HeaderValue::from_bytes(header.value),
-                ) {
-                    info.headers_mut().append(n, v);
-                }
-            }
-        }
+        relayed += 1;
+        let info = h2_response(&resp_buf[..h.raw_len], h.status, false);
         respond
             .send_informational(info)
             .map_err(|_| RespError::Closed)?;
         let rest = resp_buf[h.raw_len..].to_vec();
-        h = crate::http::read_response_head_timed(up, resp_buf, max, &mut timer, &rest).await?;
+        h = read_response_head_timed(up, resp_buf, max, &mut timer, &rest).await?;
     }
-    Err(RespError::Head(HeadError::Invalid))
+    Ok(h)
+}
+
+/// An HTTP/1.1 response head (`raw`, already parsed once) as h2 headers:
+/// connection-specific headers dropped, and Content-Length too when the
+/// body is chunked (h2 reframes it).
+fn h2_response(raw: &[u8], status: u16, chunked: bool) -> Response<()> {
+    let mut resp = Response::new(());
+    *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut headers = [httparse::EMPTY_HEADER; crate::http::MAX_HEADERS];
+    let mut parsed = httparse::Response::new(&mut headers);
+    let _ = parsed.parse(raw);
+    for h in parsed.headers.iter() {
+        let lower = h.name.to_ascii_lowercase();
+        if DROP_RESP.contains(&lower.as_str()) || (chunked && lower == "content-length") {
+            continue;
+        }
+        if let (Ok(n), Ok(v)) = (
+            HeaderName::from_bytes(lower.as_bytes()),
+            HeaderValue::from_bytes(h.value),
+        ) {
+            resp.headers_mut().append(n, v);
+        }
+    }
+    resp
 }
 
 /// Upstream bytes: what was read along with the head, then the socket.
