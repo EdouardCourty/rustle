@@ -22,55 +22,53 @@ pub(crate) enum UpstreamError {
 
 /// Policy on `host:port`, resolution, then policy on each address: the
 /// allowed addresses, in resolver order. `key` (`host:port`) is the DNS
-/// cache key. A literal IP skips the resolver. When no address is allowed
-/// the refusal of the first one is returned.
+/// cache key. A literal IP skips the resolver; a lookup is bounded by
+/// `connect_timeout`. When no address is allowed the refusal of the first
+/// one is returned.
 pub(crate) async fn resolve(
     host: &str,
     port: u16,
     key: &str,
-    timeout_after: Duration,
+    connect_timeout: Duration,
     dns: &DnsCache,
     dest: &DestPolicy,
 ) -> Result<Vec<SocketAddr>, UpstreamError> {
     dest.check_target(host, port)
         .map_err(UpstreamError::Forbidden)?;
-    let addrs = match host.parse::<IpAddr>() {
+    let mut addrs = match host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
-        Err(_) => lookup(host, port, key, timeout_after, dns).await?,
+        Err(_) => lookup(host, port, key, connect_timeout, dns).await?,
     };
     let mut first_refusal = None;
-    let allowed: Vec<SocketAddr> = addrs
-        .iter()
-        .copied()
-        .filter(|&a| match dest.check_addr(a) {
-            Ok(()) => true,
-            Err(r) => {
-                first_refusal.get_or_insert(r);
-                false
-            }
-        })
-        .collect();
-    if allowed.is_empty() {
+    addrs.retain(|&a| match dest.check_addr(a) {
+        Ok(()) => true,
+        Err(r) => {
+            first_refusal.get_or_insert(r);
+            false
+        }
+    });
+    if addrs.is_empty() {
         return Err(UpstreamError::Forbidden(
             first_refusal.unwrap_or(Refusal::Private),
         ));
     }
-    Ok(allowed)
+    Ok(addrs)
 }
 
-/// Builds the upstream connection to `host:port` ([`resolve`], then the
-/// allowed addresses tried in order: a host's first A/AAAA record is not
-/// guaranteed to answer), bounded by `connect` overall.
+/// Builds the upstream connection to `host:port`: [`resolve`], then the
+/// allowed addresses tried in order (a host's first A/AAAA record is not
+/// guaranteed to answer). The lookup and the connection attempts are each
+/// bounded by `connect_timeout`.
 pub(crate) async fn connect(
     host: &str,
     port: u16,
-    connect: Duration,
+    connect_timeout: Duration,
     dns: &DnsCache,
     key: &str,
     dest: &DestPolicy,
 ) -> Result<TcpStream, UpstreamError> {
-    let addrs = resolve(host, port, key, connect, dns, dest).await?;
-    match timeout(connect, connect_first(&addrs)).await {
+    let addrs = resolve(host, port, key, connect_timeout, dns, dest).await?;
+    match timeout(connect_timeout, connect_first(&addrs)).await {
         Ok(Ok(s)) => {
             // One MB of kernel socket buffer on the upstream socket too
             // (the response->proxy leg benefits as much as the
@@ -90,13 +88,13 @@ async fn lookup(
     host: &str,
     port: u16,
     key: &str,
-    timeout_after: Duration,
+    connect_timeout: Duration,
     dns: &DnsCache,
 ) -> Result<Vec<SocketAddr>, UpstreamError> {
     if let Some(addrs) = dns.get(key) {
         return Ok(addrs);
     }
-    match timeout(timeout_after, tokio::net::lookup_host((host, port))).await {
+    match timeout(connect_timeout, tokio::net::lookup_host((host, port))).await {
         Ok(Ok(iter)) => {
             let addrs: Vec<SocketAddr> = iter.collect();
             if addrs.is_empty() {
