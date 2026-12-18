@@ -20,6 +20,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UdpSocket};
 
 use super::Services;
+use super::destination;
 use super::socks5::{REP_OK, reply};
 use crate::policy::canonical;
 
@@ -195,39 +196,18 @@ fn write_header(buf: &mut [u8], from: SocketAddr) -> usize {
     }
 }
 
-/// Destination policy + resolution (DNS cache) for one datagram.
+/// Destination policy + resolution (DNS cache) for one datagram: the
+/// first allowed address, IPv4-mapped addresses unwrapped.
 async fn resolve(svc: &Services, host: &str, port: u16) -> Option<SocketAddr> {
-    if !svc.dest.host_allowed(host) || !svc.dest.port_allowed(port) {
-        return None;
-    }
-    let addrs: Vec<SocketAddr> = match host.parse::<IpAddr>() {
-        Ok(ip) => vec![SocketAddr::new(ip, port)],
-        Err(_) => {
-            let key = format!("{host}:{port}");
-            match svc.dns.get(&key) {
-                Some(a) => a,
-                None => {
-                    let v: Vec<SocketAddr> = tokio::time::timeout(
-                        svc.cfg.timeouts.connect,
-                        tokio::net::lookup_host((host, port)),
-                    )
-                    .await
-                    .ok()?
-                    .ok()?
-                    .collect();
-                    if v.is_empty() {
-                        return None;
-                    }
-                    svc.dns.put(key, v.clone());
-                    v
-                }
-            }
-        }
-    };
+    let key = format!("{host}:{port}");
+    let timeout = svc.cfg.timeouts.connect;
+    let addrs = destination::resolve(host, port, &key, timeout, &svc.dns, &svc.dest)
+        .await
+        .ok()?;
     addrs
         .into_iter()
         .map(|a| SocketAddr::new(canonical(a.ip()), a.port()))
-        .find(|&a| svc.dest.addr_allowed(a))
+        .next()
 }
 
 #[cfg(test)]

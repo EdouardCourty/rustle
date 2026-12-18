@@ -9,7 +9,7 @@ use super::Shared;
 use crate::auth::Authenticator;
 use crate::config::Config;
 use crate::dns::DnsCache;
-use crate::policy::{AuthLimiter, ClientPolicy, DestPolicy};
+use crate::policy::{AuthLimiter, ClientGate, DestPolicy};
 
 /// The config-derived state `reload` replaces, as one immutable snapshot.
 /// Connections hold the snapshot they were accepted under until they end.
@@ -18,7 +18,7 @@ pub(super) struct Live {
     pub(super) auth: Arc<Authenticator>,
     pub(super) dns: Arc<DnsCache>,
     pub(super) dest: Arc<DestPolicy>,
-    pub(super) clients: Arc<ClientPolicy>,
+    pub(super) clients: Arc<ClientGate>,
     pub(super) limiter: Arc<AuthLimiter>,
     /// HTTPS proxy listener's acceptor (None = plain only).
     pub(super) tls: Option<tokio_rustls::TlsAcceptor>,
@@ -55,7 +55,7 @@ impl Live {
         Ok(Live {
             auth: Arc::new(Authenticator::new(&cfg.auth.api_keys)),
             dest: Arc::new(DestPolicy::from_config(&cfg)?),
-            clients: Arc::new(ClientPolicy::from_config(&cfg)?),
+            clients: Arc::new(ClientGate::new(&cfg, limiter.clone())?),
             dns,
             limiter,
             tls,

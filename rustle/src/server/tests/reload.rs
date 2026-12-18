@@ -76,6 +76,35 @@ async fn reload_swaps_keys_and_keeps_the_old_config_on_error() {
 }
 
 #[tokio::test]
+async fn reload_narrowing_allowed_ports_applies_to_pooled_upstreams() {
+    let dir = std::env::temp_dir().join(format!("rustle-reload-ports-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, reload_toml("k", "")).unwrap();
+    let up = origin().await;
+    let cfg = Config::load(&path).unwrap();
+    let srv = start_with(Arc::new(cfg), Some(path.clone())).unwrap();
+    let addr = srv.local_addr();
+    // The keep-alive origin's socket goes back to the shard pool.
+    assert!(get_with_key(addr, up, "k").await.contains("200"));
+
+    let other = if up.port() == 1 { 2 } else { 1 };
+    let narrowed = reload_toml("k", "").replace(
+        "block_private = false\n",
+        &format!("block_private = false\nallowed_ports = [{other}]\n"),
+    );
+    std::fs::write(&path, narrowed).unwrap();
+    srv.reload().unwrap();
+    // The pooled socket must not bypass the new port rule.
+    assert!(get_with_key(addr, up, "k").await.contains("403"));
+
+    tokio::task::spawn_blocking(move || srv.shutdown_and_join())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn control_socket_reloads_and_rejects_unknown_commands() {
     use tokio::net::UnixStream;
     let dir = std::env::temp_dir().join(format!("rustle-ctl-{}", std::process::id()));

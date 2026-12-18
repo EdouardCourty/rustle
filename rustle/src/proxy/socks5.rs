@@ -13,7 +13,8 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use super::Services;
-use super::pipeline::{self, UpstreamError};
+use super::destination::{self, UpstreamError};
+use super::pipeline;
 use crate::relay;
 
 const VER: u8 = 5;
@@ -62,32 +63,28 @@ pub async fn handle_socks5(mut client: TcpStream, peer: IpAddr, svc: Arc<Service
     key.push_str(&host);
     key.push(':');
     pipeline::push_u16(&mut key, port);
-    let up = match pipeline::connect_upstream(
-        &host,
-        port,
-        cfg.timeouts.connect,
-        &svc.dns,
-        &key,
-        &svc.dest,
-    )
-    .await
-    {
-        Ok(up) => up,
-        Err(e) => {
-            // Access log speaks HTTP status codes for every transport.
-            let (rep, status, reason) = match e {
-                UpstreamError::Forbidden(r) => (REP_NOT_ALLOWED, 403, Some(r)),
-                UpstreamError::Timeout => (REP_TTL_EXPIRED, 504, None),
-                UpstreamError::Other(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                    (REP_REFUSED, 502, Some("refused"))
-                }
-                UpstreamError::Other(_) => (REP_HOST_UNREACHABLE, 502, None),
-            };
-            svc.log_fail(peer, "socks5", "connect", &key, status, reason);
-            let _ = reply(&mut client, rep, None).await;
-            return;
-        }
-    };
+    let up =
+        match destination::connect(&host, port, cfg.timeouts.connect, &svc.dns, &key, &svc.dest)
+            .await
+        {
+            Ok(up) => up,
+            Err(e) => {
+                // Access log speaks HTTP status codes for every transport.
+                let (rep, status, reason) = match e {
+                    UpstreamError::Forbidden(why) => (REP_NOT_ALLOWED, 403, Some(why.reason())),
+                    UpstreamError::Timeout => (REP_TTL_EXPIRED, 504, None),
+                    UpstreamError::Other(e)
+                        if e.kind() == std::io::ErrorKind::ConnectionRefused =>
+                    {
+                        (REP_REFUSED, 502, Some("refused"))
+                    }
+                    UpstreamError::Other(_) => (REP_HOST_UNREACHABLE, 502, None),
+                };
+                svc.log_fail(peer, "socks5", "connect", &key, status, reason);
+                let _ = reply(&mut client, rep, None).await;
+                return;
+            }
+        };
     let _ = up.set_nodelay(true);
     if reply(&mut client, REP_OK, up.local_addr().ok())
         .await
