@@ -193,27 +193,25 @@ pub(super) async fn http<C: ClientStream>(
             }
         }
         // The idle timeout is applied per read inside read_response_head.
-        match split_timeout(read_response_head(&mut up, resp_buf, max_head, idle, &[]).await) {
-            Ok(Ok(h)) => break (up, h, ctx.upload(true)),
+        match read_response_head(&mut up, resp_buf, max_head, idle, &[]).await {
+            Ok(h) => break (up, h, ctx.upload(true)),
+            Err(e) if e.is_timeout() => {
+                log_fail(504, Some("no-response")); // idle timeout on the response head
+                super::reply(client, RESP_504).await;
+                return false;
+            }
             // B6: retry once on ANY I/O failure of a pooled socket — clean
             // EOF or RST — as long as the request is replayable (B7).
-            Ok(Err(RespError::Head(HeadError::Io(_))))
-                if from_pool && attempt == 1 && replayable =>
-            {
+            Err(RespError::Head(HeadError::Io(_))) if from_pool && attempt == 1 && replayable => {
                 continue; // stale/rst pooled socket: retry, fresh this time
             }
-            Ok(Err(RespError::Closed)) if from_pool && attempt == 1 && replayable => {
+            Err(RespError::Closed) if from_pool && attempt == 1 && replayable => {
                 continue; // stale pooled socket: retry, fresh this time
             }
             // Nothing reached the client yet: answer, then close.
-            Ok(Err(_)) => {
+            Err(_) => {
                 log_fail(502, Some("no-response"));
                 super::reply(client, RESP_502).await;
-                return false;
-            }
-            Err(_) => {
-                log_fail(504, Some("no-response")); // idle timeout on the response head
-                super::reply(client, RESP_504).await;
                 return false;
             }
         }
@@ -389,10 +387,6 @@ pub(super) async fn http<C: ClientStream>(
     !(head.close || head.version_minor == 0 || close_after || eof_delimited)
 }
 
-/// Writes the rewritten request head plus the request body to the upstream.
-/// Returns false when the client connection must be dropped. Sets
-/// `*body_rejected` when the configured request-body budget was exceeded
-/// (the caller answers 413 instead of relaying).
 /// Per-connection config + scratch for the upstream write path (one place
 /// to pass instead of five loose arguments).
 struct UpWriteCtx<'a> {
@@ -481,6 +475,9 @@ fn body_buffered(head: &RequestHead, buf: &[u8]) -> bool {
         && head.content_length.unwrap_or(0) as usize <= buf.len().saturating_sub(head.raw_len)
 }
 
+/// Writes the rewritten request head plus the request body to the upstream
+/// (Content-Length or chunked). `ctx` records what was sent; an error says
+/// why the request could not be forwarded (see [`reply_upload_error`]).
 async fn forward_request<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     client: &mut C,
     up: &mut W,
@@ -768,17 +765,6 @@ async fn connect_first(
     Err(last.unwrap_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no address to try")
     }))
-}
-
-/// Splits an idle timeout (outer `Err`, answered 504) from the other head
-/// errors, the shape the former outer `timeout()` gave.
-fn split_timeout(
-    r: Result<ResponseHead, RespError>,
-) -> Result<Result<ResponseHead, RespError>, ()> {
-    match r {
-        Err(e) if e.is_timeout() => Err(()),
-        r => Ok(r),
-    }
 }
 
 /// `Expect: 100-continue` with a body still to come: the upload and the

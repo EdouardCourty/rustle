@@ -544,7 +544,7 @@ async fn forward(ctx: &Ctx, req: Request<RecvStream>, mut respond: SendResponse<
             }
         }
         let timer = IdleTimer::new(idle);
-        match read_head_final(&mut up, &mut resp_buf, max_head, &mut respond, timer).await {
+        match read_final_head(&mut up, &mut resp_buf, max_head, &mut respond, timer).await {
             Ok(h) => break (up, h, sent, true),
             Err(e @ (RespError::Closed | RespError::Head(HeadError::Io(_))))
                 if !e.is_timeout() && pooled && attempt == 1 && replayable =>
@@ -728,14 +728,14 @@ async fn upload_with_continue(
     let (upload_timer, response_timer) = IdleTimer::pair(idle);
     let mut up_w = ProgressWriter::new(up_w, upload_timer);
     let sending = upload(body, &mut up_w, len, budget, idle);
-    let receiving = read_head_final(&mut up_r, resp_buf, max_head, respond, response_timer);
+    let receiving = read_final_head(&mut up_r, resp_buf, max_head, respond, response_timer);
     race_upload(sending, receiving, |e| *e == UploadFailed::Upstream).await
 }
 
 /// Reads the final response head, relaying each informational one to the
 /// client as an h2 informational response (at most
 /// [`MAX_INFORMATIONAL_RESPONSES`]). `timer` bounds every read.
-async fn read_head_final<R: tokio::io::AsyncRead + Unpin>(
+async fn read_final_head<R: tokio::io::AsyncRead + Unpin>(
     up: &mut R,
     resp_buf: &mut Vec<u8>,
     max: usize,
