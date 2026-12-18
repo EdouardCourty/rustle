@@ -516,19 +516,28 @@ async fn forward(ctx: &Ctx, req: Request<RecvStream>, mut respond: SendResponse<
             )
             .await;
             match result {
-                Some((Ok(h), uploaded)) => {
-                    break (up, h, uploaded.unwrap_or(0), uploaded.is_some());
+                ContinueOutcome::Response { head: h, sent } => {
+                    break (up, h, sent.unwrap_or(0), sent.is_some());
                 }
-                Some((Err(e), _)) => fail_no_response(&mut respond, &e),
-                None => fail(&mut respond, StatusCode::BAD_GATEWAY, Some("no-response")),
+                ContinueOutcome::NoResponse(e) => fail_no_response(&mut respond, &e),
+                ContinueOutcome::Upload(UploadFailed::Client) => {
+                    respond.send_reset(Reason::CANCEL);
+                }
+                ContinueOutcome::Upload(UploadFailed::Upstream) => {
+                    fail(
+                        &mut respond,
+                        StatusCode::BAD_GATEWAY,
+                        Some("upstream-write"),
+                    );
+                }
             }
             return;
         }
         let mut sent = 0;
         if has_body {
             match upload(&mut body, &mut up, body_len, budget, idle).await {
-                Some(n) => sent = n,
-                None => {
+                Ok(n) => sent = n,
+                Err(_) => {
                     respond.send_reset(Reason::CANCEL);
                     return;
                 }
@@ -635,14 +644,14 @@ async fn forward(ctx: &Ctx, req: Request<RecvStream>, mut respond: SendResponse<
 
 /// Streams the h2 request body upstream: exactly `len` bytes, or chunked
 /// framing when the length is unknown (each DATA frame = one chunk).
-/// `budget` caps the body (0 = unlimited).
+/// `budget` caps the body (0 = unlimited). Returns the body bytes sent.
 async fn upload<W: tokio::io::AsyncWrite + Unpin>(
     body: &mut RecvStream,
     up: &mut W,
     len: Option<u64>,
     budget: u64,
     idle: Duration,
-) -> Option<u64> {
+) -> Result<u64, UploadFailed> {
     let mut t = IdleTimer::new(idle);
     let mut sent: u64 = 0;
     loop {
@@ -650,7 +659,7 @@ async fn upload<W: tokio::io::AsyncWrite + Unpin>(
             Some(Some(Ok(chunk))) => {
                 sent += chunk.len() as u64;
                 if len.is_some_and(|l| sent > l) || (budget > 0 && sent > budget) {
-                    return None;
+                    return Err(UploadFailed::Client);
                 }
                 let n = chunk.len();
                 let ok = match len {
@@ -668,29 +677,56 @@ async fn upload<W: tokio::io::AsyncWrite + Unpin>(
                     }
                 };
                 if !ok {
-                    return None;
+                    return Err(UploadFailed::Upstream);
                 }
                 let _ = body.flow_control().release_capacity(n);
                 t.reset();
             }
             Some(None) => {
-                let ok = match len {
-                    Some(l) => sent == l,
-                    None => matches!(t.park(up.write_all(b"0\r\n\r\n")).await, Some(Ok(()))),
+                return match len {
+                    // A body shorter than its Content-Length.
+                    Some(l) if sent != l => Err(UploadFailed::Client),
+                    Some(_) => Ok(sent),
+                    None => match t.park(up.write_all(b"0\r\n\r\n")).await {
+                        Some(Ok(())) => Ok(sent),
+                        _ => Err(UploadFailed::Upstream),
+                    },
                 };
-                return ok.then_some(sent);
             }
-            _ => return None,
+            // Stream error or idle client.
+            _ => return Err(UploadFailed::Client),
         }
     }
+}
+
+/// Which side made an h2 upload fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadFailed {
+    /// The client: stream error, idle, body longer or shorter than
+    /// declared, over the budget.
+    Client,
+    /// Writing to the upstream failed.
+    Upstream,
+}
+
+/// How an `Expect: 100-continue` exchange ended.
+enum ContinueOutcome {
+    /// The final response head; `sent` is the body size when the upload
+    /// finished first, `None` when the response came before.
+    Response {
+        head: ResponseHead,
+        sent: Option<u64>,
+    },
+    /// No usable final head (closed, invalid, timed out).
+    NoResponse(RespError),
+    /// The upload failed before any final head.
+    Upload(UploadFailed),
 }
 
 /// `Expect: 100-continue`: the upload and the response head read run
 /// concurrently, so `100 Continue` (relayed as an h2 informational
 /// response) or an early final answer arrives while the body is in flight.
-/// Upload progress keeps the response deadline alive. Returns the final
-/// head and the body bytes sent (`None`: the response came first); `None`
-/// when the upload failed first.
+/// Upload progress keeps the response deadline alive.
 #[allow(clippy::too_many_arguments)]
 async fn upload_with_continue(
     body: &mut RecvStream,
@@ -701,18 +737,22 @@ async fn upload_with_continue(
     resp_buf: &mut Vec<u8>,
     max_head: usize,
     respond: &mut SendResponse<Bytes>,
-) -> Option<(Result<ResponseHead, RespError>, Option<u64>)> {
+) -> ContinueOutcome {
     let (mut up_r, up_w) = up.split();
     let (upload_timer, response_timer) = IdleTimer::pair(idle);
     let mut up_w = ProgressWriter::new(up_w, upload_timer);
     let sending = upload(body, &mut up_w, len, budget, idle);
     let receiving = read_head_final(&mut up_r, resp_buf, max_head, respond, response_timer);
     tokio::pin!(sending, receiving);
+    let response_outcome = |r: Result<ResponseHead, RespError>, sent| match r {
+        Ok(head) => ContinueOutcome::Response { head, sent },
+        Err(e) => ContinueOutcome::NoResponse(e),
+    };
     tokio::select! {
-        r = &mut receiving => Some((r, None)),
+        r = &mut receiving => response_outcome(r, None),
         sent = &mut sending => match sent {
-            Some(n) => Some((receiving.as_mut().await, Some(n))),
-            None => None,
+            Ok(n) => response_outcome(receiving.as_mut().await, Some(n)),
+            Err(e) => ContinueOutcome::Upload(e),
         },
     }
 }
