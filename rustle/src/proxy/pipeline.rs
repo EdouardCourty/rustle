@@ -167,10 +167,9 @@ pub(super) async fn http<C: ClientStream>(
             )
             .await;
             match result {
-                ContinueOutcome::Response {
-                    head: h,
-                    upload_finished,
-                } => break (up, h, ctx.upload(upload_finished)),
+                ContinueOutcome::Response { head: h, uploaded } => {
+                    break (up, h, ctx.upload(uploaded.is_some()));
+                }
                 ContinueOutcome::NoResponse(e) if e.is_timeout() => {
                     log_fail(504, Some("no-response"));
                     super::reply(client, RESP_504).await;
@@ -796,7 +795,7 @@ async fn forward_with_continue<C: ClientStream>(
     ctx: &mut UpWriteCtx<'_>,
     resp_buf: &mut Vec<u8>,
     max_head: usize,
-) -> ContinueOutcome {
+) -> ContinueOutcome<(), UploadError> {
     let idle = ctx.idle;
     let (mut client_r, mut client_w) = tokio::io::split(client);
     let (mut up_r, up_w) = up.split();
@@ -811,35 +810,53 @@ async fn forward_with_continue<C: ClientStream>(
         idle,
         &mut response_timer,
     );
-    tokio::pin!(upload, response);
-    let response_outcome = |r: Result<ResponseHead, RespError>, upload_finished| match r {
-        Ok(head) => ContinueOutcome::Response {
-            head,
-            upload_finished,
-        },
-        Err(e) => ContinueOutcome::NoResponse(e),
-    };
-    tokio::select! {
-        r = &mut response => response_outcome(r, false),
-        uploaded = &mut upload => match uploaded {
-            Ok(()) => response_outcome(response.as_mut().await, true),
-            Err(e) => ContinueOutcome::Upload(e),
-        },
-    }
+    race_upload(upload, response, |e| *e == UploadError::Upstream).await
 }
 
-/// How an `Expect: 100-continue` exchange ended.
-enum ContinueOutcome {
-    /// The final response head; `upload_finished` is false when it arrived
-    /// before the upload ended.
+/// How an `Expect: 100-continue` exchange ended (HTTP/1 and h2).
+pub(super) enum ContinueOutcome<U, E> {
+    /// The final response head; `uploaded` is the upload's result when it
+    /// finished first, `None` when the response came before.
     Response {
         head: ResponseHead,
-        upload_finished: bool,
+        uploaded: Option<U>,
     },
     /// No usable final head (closed, invalid, timed out).
     NoResponse(RespError),
-    /// The upload failed before any final head.
-    Upload(UploadError),
+    /// The upload failed and no final head could be read.
+    Upload(E),
+}
+
+/// Runs an upload and the response head read concurrently. A head already
+/// read wins over an upload failure seen in the same wake (`biased`), and
+/// after an upstream-side failure (`upstream_side`) the head is still
+/// awaited: an origin that answers early and closes makes the upload fail,
+/// but its answer is in the receive buffer. A client-side failure stops at
+/// once.
+pub(super) async fn race_upload<U, E>(
+    upload: impl Future<Output = Result<U, E>>,
+    response: impl Future<Output = Result<ResponseHead, RespError>>,
+    upstream_side: fn(&E) -> bool,
+) -> ContinueOutcome<U, E> {
+    tokio::pin!(upload, response);
+    tokio::select! {
+        biased;
+        r = &mut response => match r {
+            Ok(head) => ContinueOutcome::Response { head, uploaded: None },
+            Err(e) => ContinueOutcome::NoResponse(e),
+        },
+        u = &mut upload => match u {
+            Ok(v) => match response.as_mut().await {
+                Ok(head) => ContinueOutcome::Response { head, uploaded: Some(v) },
+                Err(e) => ContinueOutcome::NoResponse(e),
+            },
+            Err(e) if upstream_side(&e) => match response.as_mut().await {
+                Ok(head) => ContinueOutcome::Response { head, uploaded: None },
+                Err(_) => ContinueOutcome::Upload(e),
+            },
+            Err(e) => ContinueOutcome::Upload(e),
+        },
+    }
 }
 
 /// Reads the final response head, relaying each informational one to the
@@ -874,6 +891,73 @@ async fn read_final_head<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn final_head(status: u16) -> ResponseHead {
+        ResponseHead {
+            raw_len: 0,
+            status,
+            content_length: Some(0),
+            keep_alive: true,
+            chunked: false,
+            no_body_status: false,
+        }
+    }
+
+    fn upstream_side(e: &UploadError) -> bool {
+        *e == UploadError::Upstream
+    }
+
+    #[tokio::test]
+    async fn early_answer_survives_an_upstream_upload_failure() {
+        // The upload fails first (origin closed after answering); the
+        // answer is read on the next poll.
+        let response = async {
+            tokio::task::yield_now().await;
+            Ok(final_head(401))
+        };
+        let upload = async { Err::<(), _>(UploadError::Upstream) };
+        match race_upload(upload, response, upstream_side).await {
+            ContinueOutcome::Response { head, uploaded } => {
+                assert_eq!(head.status, 401);
+                assert!(uploaded.is_none());
+            }
+            _ => panic!("the origin's answer was dropped"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_answer_wins_over_a_failed_upload() {
+        let response = async { Ok(final_head(413)) };
+        let upload = async { Err::<(), _>(UploadError::Upstream) };
+        let outcome = race_upload(upload, response, upstream_side).await;
+        assert!(matches!(outcome, ContinueOutcome::Response { head, .. } if head.status == 413));
+    }
+
+    #[tokio::test]
+    async fn client_side_upload_failure_does_not_wait_for_the_origin() {
+        let response = std::future::pending::<Result<ResponseHead, RespError>>();
+        let upload = async { Err::<(), _>(UploadError::TooLarge) };
+        let outcome = race_upload(upload, response, upstream_side).await;
+        assert!(matches!(
+            outcome,
+            ContinueOutcome::Upload(UploadError::TooLarge)
+        ));
+    }
+
+    #[tokio::test]
+    async fn upstream_failure_without_answer_reports_the_upload() {
+        let response = async { Err(RespError::Closed) };
+        let upload = async { Err::<(), _>(UploadError::Upstream) };
+        let response = async {
+            tokio::task::yield_now().await;
+            response.await
+        };
+        let outcome = race_upload(upload, response, upstream_side).await;
+        assert!(matches!(
+            outcome,
+            ContinueOutcome::Upload(UploadError::Upstream)
+        ));
+    }
 
     #[tokio::test]
     async fn short_upload_is_not_complete() {

@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use super::pipeline::{self, UpstreamError};
+use super::pipeline::{self, ContinueOutcome, UpstreamError, race_upload};
 use crate::accesslog::TargetMode;
 use crate::http::{
     HeadError, MAX_INFORMATIONAL_RESPONSES, RespError, ResponseHead, is_100_continue,
@@ -516,8 +516,8 @@ async fn forward(ctx: &Ctx, req: Request<RecvStream>, mut respond: SendResponse<
             )
             .await;
             match result {
-                ContinueOutcome::Response { head: h, sent } => {
-                    break (up, h, sent.unwrap_or(0), sent.is_some());
+                ContinueOutcome::Response { head: h, uploaded } => {
+                    break (up, h, uploaded.unwrap_or(0), uploaded.is_some());
                 }
                 ContinueOutcome::NoResponse(e) => fail_no_response(&mut respond, &e),
                 ContinueOutcome::Upload(UploadFailed::Client) => {
@@ -709,20 +709,6 @@ enum UploadFailed {
     Upstream,
 }
 
-/// How an `Expect: 100-continue` exchange ended.
-enum ContinueOutcome {
-    /// The final response head; `sent` is the body size when the upload
-    /// finished first, `None` when the response came before.
-    Response {
-        head: ResponseHead,
-        sent: Option<u64>,
-    },
-    /// No usable final head (closed, invalid, timed out).
-    NoResponse(RespError),
-    /// The upload failed before any final head.
-    Upload(UploadFailed),
-}
-
 /// `Expect: 100-continue`: the upload and the response head read run
 /// concurrently, so `100 Continue` (relayed as an h2 informational
 /// response) or an early final answer arrives while the body is in flight.
@@ -737,24 +723,13 @@ async fn upload_with_continue(
     resp_buf: &mut Vec<u8>,
     max_head: usize,
     respond: &mut SendResponse<Bytes>,
-) -> ContinueOutcome {
+) -> ContinueOutcome<u64, UploadFailed> {
     let (mut up_r, up_w) = up.split();
     let (upload_timer, response_timer) = IdleTimer::pair(idle);
     let mut up_w = ProgressWriter::new(up_w, upload_timer);
     let sending = upload(body, &mut up_w, len, budget, idle);
     let receiving = read_head_final(&mut up_r, resp_buf, max_head, respond, response_timer);
-    tokio::pin!(sending, receiving);
-    let response_outcome = |r: Result<ResponseHead, RespError>, sent| match r {
-        Ok(head) => ContinueOutcome::Response { head, sent },
-        Err(e) => ContinueOutcome::NoResponse(e),
-    };
-    tokio::select! {
-        r = &mut receiving => response_outcome(r, None),
-        sent = &mut sending => match sent {
-            Ok(n) => response_outcome(receiving.as_mut().await, Some(n)),
-            Err(e) => ContinueOutcome::Upload(e),
-        },
-    }
+    race_upload(sending, receiving, |e| *e == UploadFailed::Upstream).await
 }
 
 /// Reads the final response head, relaying each informational one to the
