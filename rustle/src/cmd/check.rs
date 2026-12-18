@@ -7,7 +7,6 @@ use anyhow::Context;
 
 use super::resolve_config;
 use crate::config::Config;
-use crate::policy::{ClientPolicy, DestPolicy};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -18,8 +17,7 @@ pub struct Args {
 pub fn run(args: Args) -> anyhow::Result<i32> {
     let path = resolve_config(args.config)?;
     let cfg = Config::load(&path).with_context(|| format!("loading {}", path.display()))?;
-    DestPolicy::from_config(&cfg).context("[filter]")?;
-    ClientPolicy::from_config(&cfg).context("[auth] allow_clients")?;
+    crate::policy::validate(&cfg)?;
     if !cfg.tls.listen.is_empty() {
         crate::tls::acceptor(&cfg.tls, false).context("[tls] certificate / key")?;
     }

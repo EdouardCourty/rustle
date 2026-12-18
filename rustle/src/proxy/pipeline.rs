@@ -11,23 +11,15 @@ use tokio::time::timeout;
 
 use crate::accesslog::TargetMode;
 use crate::config::Config;
-use crate::dns::DnsCache;
 use crate::http::{
     HeadError, MAX_INFORMATIONAL_RESPONSES, RequestHead, RespError, ResponseHead, Span, Target,
     force_close, is_informational, read_response_head, read_response_head_timed,
 };
-use crate::policy::DestPolicy;
 use crate::relay;
 use crate::stream::ClientStream;
 
+use super::destination::{self, UpstreamError};
 use super::{RESP_502, RESP_504};
-
-pub(crate) enum UpstreamError {
-    Timeout,
-    /// Refused by the destination policy: "port" | "private" | "deny".
-    Forbidden(&'static str),
-    Other(std::io::Error),
-}
 
 /// 413 Payload Too Large (body limit exceeded) — one-line each way, the
 /// client must know the request was rejected before it finishes sending
@@ -101,8 +93,11 @@ pub(super) async fn http<C: ClientStream>(
         }
     };
 
-    if !svc.dest.host_allowed(host_str) {
-        log_fail(403, Some("hostname"));
+    // Destination policy on every request: a pooled socket skips the
+    // resolution stage, the name and port rules still apply (a reload may
+    // have changed them since the socket was opened).
+    if let Err(why) = svc.dest.check_target(host_str, port) {
+        log_fail(403, Some(why.reason()));
         super::reply(client, super::RESP_403).await;
         return false;
     }
@@ -114,11 +109,12 @@ pub(super) async fn http<C: ClientStream>(
         attempt += 1;
         let (mut up, from_pool) = match pool.take(key) {
             Some(s) => (s, true),
-            None => match connect_upstream(host_str, port, connect, &svc.dns, key, &svc.dest).await
+            None => match destination::connect(host_str, port, connect, &svc.dns, key, &svc.dest)
+                .await
             {
                 Ok(s) => (s, false),
-                Err(UpstreamError::Forbidden(reason)) => {
-                    log_fail(403, Some(reason));
+                Err(UpstreamError::Forbidden(why)) => {
+                    log_fail(403, Some(why.reason()));
                     super::reply(client, super::RESP_403).await;
                     return false;
                 }
@@ -648,87 +644,6 @@ async fn forward_chunked<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 
-/// Builds the upstream connection to `host:port`:
-/// - numeric IP: connect directly (no blocking resolver),
-/// - hostname: DNS cache, else resolve once and cache (all addresses kept
-///   and tried in order — a host's first A/AAAA record is not guaranteed
-///   to answer).
-pub(super) async fn connect_upstream(
-    host: &str,
-    port: u16,
-    connect: Duration,
-    dns: &DnsCache,
-    key: &str,
-    dest: &DestPolicy,
-) -> Result<TcpStream, UpstreamError> {
-    if !dest.host_allowed(host) {
-        return Err(UpstreamError::Forbidden("hostname"));
-    }
-    if !dest.port_allowed(port) {
-        return Err(UpstreamError::Forbidden("port"));
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        // Fast path: numeric IP target, skip the blocking DNS pool entirely.
-        let addr = std::net::SocketAddr::from((ip, port));
-        if let Some(reason) = dest.addr_verdict(addr) {
-            return Err(UpstreamError::Forbidden(reason));
-        }
-        match timeout(connect, TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => {
-                widen_buffers(&s);
-                Ok(s)
-            }
-            Ok(Err(e)) => Err(UpstreamError::Other(e)),
-            Err(_) => Err(UpstreamError::Timeout),
-        }
-    } else {
-        // Resolve once and cache: without this, every CONNECT to a hostname
-        // pays a getaddrinfo in the 512-thread blocking pool, and bursts
-        // of CONNECTs overflow it and blow the connect timeout.
-        let addrs = match dns.get(key) {
-            Some(a) => a,
-            None => match timeout(connect, tokio::net::lookup_host((host, port))).await {
-                Ok(Ok(iter)) => {
-                    let v: Vec<std::net::SocketAddr> = iter.collect();
-                    if v.is_empty() {
-                        return Err(UpstreamError::Other(std::io::Error::new(
-                            std::io::ErrorKind::AddrNotAvailable,
-                            "no address for host",
-                        )));
-                    }
-                    dns.put(key.to_string(), v.clone());
-                    v
-                }
-                Ok(Err(e)) => return Err(UpstreamError::Other(e)),
-                Err(_) => return Err(UpstreamError::Timeout),
-            },
-        };
-        // Policy on the resolved addresses (a public name pointing at a
-        // private address is refused too): disallowed ones are skipped.
-        if !addrs.iter().any(|&a| dest.addr_allowed(a)) {
-            let reason = addrs
-                .first()
-                .and_then(|&a| dest.addr_verdict(a))
-                .unwrap_or("private");
-            return Err(UpstreamError::Forbidden(reason));
-        }
-        match timeout(connect, connect_first(&addrs, dest)).await {
-            Ok(Ok(s)) => {
-                widen_buffers(&s);
-                Ok(s)
-            }
-            Ok(Err(e)) => Err(UpstreamError::Other(e)),
-            Err(_) => Err(UpstreamError::Timeout),
-        }
-    }
-}
-
-/// One MB of kernel socket buffer on the upstream socket too (the
-/// response->proxy leg benefits as much as the proxy->client one).
-fn widen_buffers(sock: &TcpStream) {
-    crate::server::widen_buffers(sock);
-}
-
 /// Appends `v`'s decimal digits without allocating (the origin key is a
 /// connection-owned scratch; `port.to_string()` cost one malloc per
 /// request in the keep-alive hot path).
@@ -747,24 +662,6 @@ pub(super) fn push_u16(s: &mut String, v: u16) {
     for i in (0..n).rev() {
         s.push(digits[i] as char);
     }
-}
-
-/// Try each address in order until one connects (sequential, same as
-/// tokio's `TcpStream::connect((host, port))` behavior).
-async fn connect_first(
-    addrs: &[std::net::SocketAddr],
-    dest: &DestPolicy,
-) -> std::io::Result<TcpStream> {
-    let mut last = None;
-    for &addr in addrs.iter().filter(|&&a| dest.addr_allowed(a)) {
-        match TcpStream::connect(addr).await {
-            Ok(s) => return Ok(s),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.unwrap_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no address to try")
-    }))
 }
 
 /// `Expect: 100-continue` with a body still to come: the upload and the

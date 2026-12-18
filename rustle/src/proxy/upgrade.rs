@@ -15,7 +15,8 @@ use crate::http::{
 use crate::relay;
 use crate::stream::ClientStream;
 
-use super::pipeline::{UpstreamError, connect_upstream, push_u16};
+use super::destination::{self, UpstreamError};
+use super::pipeline::push_u16;
 use super::{RESP_400, RESP_403, RESP_502, RESP_504, Services, Tunnel, reply};
 
 #[allow(clippy::too_many_arguments)]
@@ -55,7 +56,7 @@ pub(super) async fn websocket<C: ClientStream>(
     }
 
     // Always a fresh connection: an upgraded socket never returns to the pool.
-    let mut up = match connect_upstream(
+    let mut up = match destination::connect(
         &host_str,
         *port,
         cfg.timeouts.connect,
@@ -66,8 +67,8 @@ pub(super) async fn websocket<C: ClientStream>(
     .await
     {
         Ok(s) => s,
-        Err(UpstreamError::Forbidden(reason)) => {
-            fail(403, Some(reason));
+        Err(UpstreamError::Forbidden(why)) => {
+            fail(403, Some(why.reason()));
             reply(client, RESP_403).await;
             return None;
         }

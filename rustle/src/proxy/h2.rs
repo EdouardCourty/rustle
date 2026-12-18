@@ -25,7 +25,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use super::pipeline::{self, ContinueOutcome, UpstreamError, race_upload};
+use super::destination::{self, UpstreamError};
+use super::pipeline::{self, ContinueOutcome, race_upload};
 use crate::accesslog::TargetMode;
 use crate::http::{
     HeadError, MAX_INFORMATIONAL_RESPONSES, RespError, ResponseHead, is_100_continue,
@@ -195,7 +196,7 @@ async fn dial(
     port: u16,
     key: &str,
 ) -> Result<TcpStream, (StatusCode, Option<&'static str>)> {
-    match pipeline::connect_upstream(
+    match destination::connect(
         host,
         port,
         ctx.cfg.timeouts.connect,
@@ -210,7 +211,7 @@ async fn dial(
             Ok(up)
         }
         Err(UpstreamError::Timeout) => Err((StatusCode::GATEWAY_TIMEOUT, None)),
-        Err(UpstreamError::Forbidden(r)) => Err((StatusCode::FORBIDDEN, Some(r))),
+        Err(UpstreamError::Forbidden(why)) => Err((StatusCode::FORBIDDEN, Some(why.reason()))),
         Err(UpstreamError::Other(e)) => {
             tracing::debug!(error = %e, "upstream connect failed");
             Err((StatusCode::BAD_GATEWAY, None))
@@ -432,8 +433,10 @@ async fn forward(ctx: &Ctx, req: Request<RecvStream>, mut respond: SendResponse<
         .authority()
         .map(|a| a.as_str().to_string())
         .unwrap_or_default();
-    if !ctx.svc.dest.host_allowed(&host) {
-        fail(&mut respond, StatusCode::FORBIDDEN, Some("hostname"));
+    // Destination policy on every request, pooled socket or not (see the
+    // HTTP/1 pipeline).
+    if let Err(why) = ctx.dest.check_target(&host, port) {
+        fail(&mut respond, StatusCode::FORBIDDEN, Some(why.reason()));
         return;
     }
     let key = origin_key(&host, port);
