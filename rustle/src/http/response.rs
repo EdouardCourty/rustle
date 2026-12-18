@@ -7,8 +7,6 @@
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
-use tokio::time::timeout;
 
 use super::MAX_HEADERS;
 use super::request::{HeadError, contains_token};
@@ -41,15 +39,59 @@ pub enum RespError {
     Closed,
 }
 
+impl RespError {
+    /// The idle timeout expired before the head was complete.
+    pub(crate) fn is_timeout(&self) -> bool {
+        matches!(self, RespError::Head(HeadError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
+    }
+}
+
+/// A non-final 1xx response (101 Switching Protocols is final).
+pub(crate) fn is_informational(status: u16) -> bool {
+    (100..200).contains(&status) && status != 101
+}
+
+/// Rewrites the head at the start of `buf` to announce `Connection: close`
+/// (any `Connection` / `Keep-Alive` header dropped), keeping the body bytes
+/// read after it. `scratch` is the connection's rewrite buffer. Lines are
+/// re-emitted with CRLF (an origin may end them with a bare LF).
+pub(crate) fn force_close(buf: &mut Vec<u8>, head: &mut ResponseHead, scratch: &mut Vec<u8>) {
+    scratch.clear();
+    // Header lines, without the empty line that ends the head.
+    let lines = buf[..head.raw_len].trim_ascii_end();
+    for line in lines.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let name = line.split(|&b| b == b':').next().unwrap_or_default();
+        if !name.eq_ignore_ascii_case(b"connection") && !name.eq_ignore_ascii_case(b"keep-alive") {
+            scratch.extend_from_slice(line);
+            scratch.extend_from_slice(b"\r\n");
+        }
+    }
+    scratch.extend_from_slice(b"Connection: close\r\n\r\n");
+    buf.splice(..head.raw_len, scratch.iter().copied());
+    head.raw_len = scratch.len();
+}
+
 /// Reads one response head from `sock` into `buf` (clearing it first).
 /// Same growth/read loop as the request-side `read_head`, but parses with
 /// `httparse::Response`. A clean EOF before any byte returns
 /// [`RespError::Closed`] — the signature of a stale pooled connection.
 pub async fn read_response_head(
-    sock: &mut TcpStream,
+    sock: &mut (impl tokio::io::AsyncRead + Unpin),
     buf: &mut Vec<u8>,
     max_bytes: usize,
     idle: Duration,
+    prefix: &[u8],
+) -> Result<ResponseHead, RespError> {
+    let mut timer = crate::relay::IdleTimer::new(idle);
+    read_response_head_timed(sock, buf, max_bytes, &mut timer, prefix).await
+}
+
+pub(crate) async fn read_response_head_timed(
+    sock: &mut (impl tokio::io::AsyncRead + Unpin),
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+    timer: &mut crate::relay::IdleTimer,
     prefix: &[u8],
 ) -> Result<ResponseHead, RespError> {
     buf.clear();
@@ -110,11 +152,12 @@ pub async fn read_response_head(
         if buf.capacity() - buf.len() < 2048 {
             buf.reserve(RESP_READ);
         }
-        let n = match timeout(idle, sock.read_buf(buf)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(RespError::Head(HeadError::Io(e))),
-            Err(_) => return Err(RespError::Head(HeadError::Io(err_timedout()))),
+        let n = match timer.park(sock.read_buf(buf)).await {
+            Some(Ok(n)) => n,
+            Some(Err(e)) => return Err(RespError::Head(HeadError::Io(e))),
+            None => return Err(RespError::Head(HeadError::Io(err_timedout()))),
         };
+        timer.reset();
         if n == 0 {
             // Clean EOF with zero bytes: stale pooled connection.
             return Err(RespError::Closed);
@@ -124,4 +167,50 @@ pub async fn read_response_head(
 
 fn err_timedout() -> std::io::Error {
     std::io::Error::from(std::io::ErrorKind::TimedOut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn force_close_replaces_connection_headers_and_keeps_the_body() {
+        let mut buf = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 4\r\nKeep-Alive: timeout=5\r\n\r\nbody".to_vec();
+        let raw_len = buf.len() - 4;
+        let mut head = ResponseHead {
+            raw_len,
+            status: 200,
+            content_length: Some(4),
+            keep_alive: true,
+            chunked: false,
+            no_body_status: false,
+        };
+        let mut scratch = Vec::new();
+        force_close(&mut buf, &mut head, &mut scratch);
+        assert_eq!(
+            buf,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+        );
+        assert_eq!(head.raw_len, buf.len() - 4);
+    }
+
+    #[test]
+    fn force_close_handles_bare_lf_heads() {
+        let mut buf =
+            b"HTTP/1.1 200 OK\nContent-Length: 4\nConnection: keep-alive\n\nbody".to_vec();
+        let mut head = ResponseHead {
+            raw_len: buf.len() - 4,
+            status: 200,
+            content_length: Some(4),
+            keep_alive: true,
+            chunked: false,
+            no_body_status: false,
+        };
+        force_close(&mut buf, &mut head, &mut Vec::new());
+        assert_eq!(
+            buf,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+        );
+        assert_eq!(head.raw_len, buf.len() - 4);
+    }
 }
