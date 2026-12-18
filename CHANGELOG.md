@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Relay origin informational and early final responses during Expect: 100-continue uploads for HTTP/1.1 and HTTP/2 clients.
 - An origin's early response during an Expect: 100-continue upload is relayed even when the origin closes before the body is sent.
+- A reload that narrows `filter.allowed_ports` now also applies to requests reusing a pooled upstream connection.
 
 ## [1.0.1] - 2026-11-22
 

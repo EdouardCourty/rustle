@@ -3,6 +3,7 @@
 //! HTTP (via the [`pipeline`]) and loops for keep-alive. Generic over the
 //! client transport ([`ClientStream`]: plain TCP or TLS).
 
+mod destination;
 mod h2;
 mod pipeline;
 mod socks5;
@@ -30,7 +31,7 @@ use crate::relay;
 use crate::stream::ClientStream;
 use crate::upstream::UpstreamPool;
 
-use pipeline::UpstreamError;
+use destination::UpstreamError;
 
 /// What a connection needs, one `Arc` per shard (one refcount bump per
 /// connection): the upstream pool is the shard's own, the rest is shared
@@ -270,7 +271,7 @@ async fn serve<C: ClientStream>(client: &mut C, peer: IpAddr, svc: &Services) ->
                 // Free the head-read buffer: the tunnel relay has its own
                 // buffers, and holding this one would inflate RAM/connection.
                 drop(std::mem::take(&mut buf));
-                return match pipeline::connect_upstream(
+                return match destination::connect(
                     &host_owned,
                     port,
                     connect,
@@ -301,8 +302,9 @@ async fn serve<C: ClientStream>(client: &mut C, peer: IpAddr, svc: &Services) ->
                         reply(client, RESP_504).await;
                         None
                     }
-                    Err(UpstreamError::Forbidden(reason)) => {
-                        svc.log_fail(peer, C::VIA, "connect", &origin_key, 403, Some(reason));
+                    Err(UpstreamError::Forbidden(why)) => {
+                        let reason = Some(why.reason());
+                        svc.log_fail(peer, C::VIA, "connect", &origin_key, 403, reason);
                         reply(client, RESP_403).await;
                         None
                     }
