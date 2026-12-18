@@ -53,14 +53,18 @@ pub(crate) fn is_informational(status: u16) -> bool {
 
 /// Rewrites the head at the start of `buf` to announce `Connection: close`
 /// (any `Connection` / `Keep-Alive` header dropped), keeping the body bytes
-/// read after it. `scratch` is the connection's rewrite buffer.
+/// read after it. `scratch` is the connection's rewrite buffer. Lines are
+/// re-emitted with CRLF (an origin may end them with a bare LF).
 pub(crate) fn force_close(buf: &mut Vec<u8>, head: &mut ResponseHead, scratch: &mut Vec<u8>) {
     scratch.clear();
-    // Header lines without the blank line that ends the head.
-    for line in buf[..head.raw_len - 2].split_inclusive(|&b| b == b'\n') {
+    // Header lines, without the empty line that ends the head.
+    let lines = buf[..head.raw_len].trim_ascii_end();
+    for line in lines.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
         let name = line.split(|&b| b == b':').next().unwrap_or_default();
         if !name.eq_ignore_ascii_case(b"connection") && !name.eq_ignore_ascii_case(b"keep-alive") {
             scratch.extend_from_slice(line);
+            scratch.extend_from_slice(b"\r\n");
         }
     }
     scratch.extend_from_slice(b"Connection: close\r\n\r\n");
@@ -183,6 +187,26 @@ mod tests {
         };
         let mut scratch = Vec::new();
         force_close(&mut buf, &mut head, &mut scratch);
+        assert_eq!(
+            buf,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+        );
+        assert_eq!(head.raw_len, buf.len() - 4);
+    }
+
+    #[test]
+    fn force_close_handles_bare_lf_heads() {
+        let mut buf =
+            b"HTTP/1.1 200 OK\nContent-Length: 4\nConnection: keep-alive\n\nbody".to_vec();
+        let mut head = ResponseHead {
+            raw_len: buf.len() - 4,
+            status: 200,
+            content_length: Some(4),
+            keep_alive: true,
+            chunked: false,
+            no_body_status: false,
+        };
+        force_close(&mut buf, &mut head, &mut Vec::new());
         assert_eq!(
             buf,
             b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
