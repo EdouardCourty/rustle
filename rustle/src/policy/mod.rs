@@ -33,6 +33,8 @@ mod limiter;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use anyhow::Context;
+
 use crate::config::Config;
 
 pub(crate) use cidr::canonical;
@@ -97,6 +99,14 @@ pub(crate) trait DestRule {
 /// A client filter, applied at accept.
 pub(crate) trait ClientRule {
     fn check(&self, ip: IpAddr) -> Result<(), Refusal>;
+}
+
+/// Checks every policy setting of `cfg` (`rustle check`), without building
+/// the gates' shared state.
+pub fn validate(cfg: &Config) -> anyhow::Result<()> {
+    DestPolicy::from_config(cfg).context("[filter]")?;
+    AllowlistRule::from_config(cfg).context("[auth] allow_clients")?;
+    Ok(())
 }
 
 fn parse_cidrs(list: &[String]) -> anyhow::Result<Vec<Cidr>> {
@@ -204,12 +214,12 @@ impl DestPolicy {
 
 /// `auth.allow_clients` (empty = everyone).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct AllowlistRule {
+struct AllowlistRule {
     allow: Vec<Cidr>,
 }
 
 impl AllowlistRule {
-    pub(crate) fn from_config(cfg: &Config) -> anyhow::Result<Self> {
+    fn from_config(cfg: &Config) -> anyhow::Result<Self> {
         Ok(Self {
             allow: parse_cidrs(&cfg.auth.allow_clients)?,
         })
