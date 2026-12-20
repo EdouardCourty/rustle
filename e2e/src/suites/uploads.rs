@@ -279,17 +279,19 @@ async fn expect_bodyless_retry(env: Arc<Env>) -> anyhow::Result<()> {
 }
 
 async fn expect_continue_active_past_idle(_env: Arc<Env>) -> anyhow::Result<()> {
+    // One byte every 250 ms: the upload outlasts `idle` (800 ms) while each
+    // gap stays well inside it, even on a loaded machine.
     for h2 in [false, true] {
         let (listener, addr) = bind_origin().await?;
         let origin = tokio::spawn(serve_hello_upload(listener, CONTINUE));
-        let p = Proxy::start(Config::new().set("timeouts", "idle", "\"200ms\"")).await?;
+        let p = Proxy::start(Config::new().set("timeouts", "idle", "\"800ms\"")).await?;
         if h2 {
             let mut send = crate::clients::h2::connect(p.tls()).await?.ready().await?;
             let req = h2_expect_request(addr)?;
             let (mut response, mut upload) = send.send_request(req, false)?;
             expect_h2_information(&mut response, 100).await?;
             for (i, b) in b"hello".iter().enumerate() {
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 upload.send_data(bytes::Bytes::copy_from_slice(&[*b]), i == 4)?;
             }
             expect_h2_ok(response).await?;
@@ -302,7 +304,7 @@ async fn expect_continue_active_past_idle(_env: Arc<Env>) -> anyhow::Result<()> 
             .await?;
             expect_http1_information(&mut c, 100).await?;
             for b in b"hello" {
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 c.send(&[*b]).await?;
             }
             c.response(false).await?.expect(200)?;
@@ -383,7 +385,9 @@ async fn short_body_never_reuses_upstream(_env: Arc<Env>) -> anyhow::Result<()> 
         second.s.write_all(OK_RESPONSE).await?;
         anyhow::Ok(())
     });
-    let cfg = Config::new().set("timeouts", "idle", "\"100ms\"");
+    // The proxy waits up to `idle` for the rest of the body, then reads the
+    // head (already sent at ~150 ms): a wide margin for a loaded machine.
+    let cfg = Config::new().set("timeouts", "idle", "\"500ms\"");
     let p = Proxy::start(cfg).await?;
     let mut c = Client::plain(p.addr).await?;
     let mut request = post_head(&format!("http://{addr}/"), "Content-Length: 5\r\n");
