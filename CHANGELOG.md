@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Relay origin informational and early final responses during Expect: 100-continue uploads for HTTP/1.1 and HTTP/2 clients.
 - An origin's early response during an Expect: 100-continue upload is relayed even when the origin closes before the body is sent.
+- `limits.max_header_bytes` is enforced on request and response heads that arrive in a single read; such a head was accepted before.
 
 ## [1.0.1] - 2026-11-22
 

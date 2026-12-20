@@ -98,6 +98,11 @@ pub async fn read_head<S: tokio::io::AsyncRead + Unpin>(
             }
         };
         if let Some(head) = parsed {
+            // A head read in one go can exceed the cap: the buffer keeps
+            // its capacity across requests, so one read may bring it all.
+            if head.raw_len > max_bytes {
+                return Err(HeadError::TooLarge);
+            }
             return Ok(Some(head));
         }
         if buf.len() >= max_bytes {
@@ -622,6 +627,26 @@ mod tests {
         assert!(
             !head_of(b"POST http://h/ HTTP/1.1\r\nHost: h\r\nExpect: something-else\r\n\r\n")
                 .expect_continue
+        );
+    }
+
+    #[tokio::test]
+    async fn head_over_the_cap_is_refused_even_in_one_read() {
+        use tokio::io::AsyncWriteExt;
+        let line = format!(
+            "GET http://h/{} HTTP/1.1\r\nHost: h\r\n\r\n",
+            "p".repeat(70_000)
+        );
+        let (mut client, mut server) = tokio::io::duplex(256 * 1024);
+        client.write_all(line.as_bytes()).await.unwrap();
+        // A connection buffer that kept its capacity from earlier requests.
+        let mut buf = Vec::with_capacity(128 * 1024);
+        let secs = Duration::from_secs(1);
+        let r = read_head(&mut server, &mut buf, 65_536, secs, secs).await;
+        assert!(
+            matches!(r, Err(HeadError::TooLarge)),
+            "{:?}",
+            r.map(|h| h.map(|h| h.raw_len))
         );
     }
 }

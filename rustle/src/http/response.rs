@@ -105,6 +105,10 @@ pub(crate) async fn read_response_head_timed(
             Err(_) => return Err(RespError::Head(HeadError::Invalid)),
         };
         if let Some(len) = parsed {
+            // Same cap whether the head took one read or several.
+            if len > max_bytes {
+                return Err(RespError::Head(HeadError::TooLarge));
+            }
             let mut content_length = None;
             let mut close = false;
             let mut chunked = false;
@@ -212,5 +216,25 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
         );
         assert_eq!(head.raw_len, buf.len() - 4);
+    }
+
+    #[tokio::test]
+    async fn head_over_the_cap_is_refused_even_in_one_read() {
+        use tokio::io::AsyncWriteExt;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nX-Pad: {}\r\nContent-Length: 0\r\n\r\n",
+            "p".repeat(70_000)
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut origin = tokio::net::TcpStream::connect(l.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut proxy, _) = l.accept().await.unwrap();
+        origin.write_all(head.as_bytes()).await.unwrap();
+        // Let the whole head reach the receive queue: one read gets it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut buf = Vec::with_capacity(128 * 1024);
+        let r = read_response_head(&mut proxy, &mut buf, 65_536, Duration::from_secs(1), &[]).await;
+        assert!(matches!(r, Err(RespError::Head(HeadError::TooLarge))));
     }
 }
