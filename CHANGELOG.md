@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-22
+
 ### Added
 
 - Reloadable destination hostname allowlists and denylists for HTTP and SOCKS5, including UDP.
@@ -46,6 +48,7 @@ Initial release.
 - `curl | sh` installer with SHA-256 verification; Linux (x86_64, aarch64) and macOS (Apple Silicon, Intel) builds.
 - Black-box end-to-end test suite and a reproducible benchmark harness; results are in `benchmarks/documentation/RESULTS.md`.
 
-[Unreleased]: https://github.com/EdouardCourty/rustle/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/EdouardCourty/rustle/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/EdouardCourty/rustle/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/EdouardCourty/rustle/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/EdouardCourty/rustle/releases/tag/v1.0.0
