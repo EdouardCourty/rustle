@@ -53,7 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -74,7 +74,7 @@ jobs:
           - { os: ubuntu-latest, e2e: full }
           - { os: ubuntu-24.04-arm, e2e: full }
           # macOS: portable fallback (no splice/kTLS), quick e2e subset.
-          - { os: macos-latest, e2e: quick }
+          - { os: macos-15, e2e: quick }
           - { os: macos-15-intel, e2e: quick }
     steps:
       - uses: actions/checkout@v7
@@ -100,7 +100,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest]
+        os: [ubuntu-22.04, macos-15]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
