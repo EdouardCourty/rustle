@@ -54,6 +54,8 @@ pub struct RequestHead {
     pub close: bool,
     /// `Connection: Upgrade` with `Upgrade: websocket` (a WebSocket handshake).
     pub upgrade: bool,
+    /// Whether the request asks the origin for permission to send its body.
+    pub expect_continue: bool,
 }
 
 /// The proxy target derived from a head: CONNECT `host:port` -> raw tunnel,
@@ -96,6 +98,11 @@ pub async fn read_head<S: tokio::io::AsyncRead + Unpin>(
             }
         };
         if let Some(head) = parsed {
+            // A head read in one go can exceed the cap: the buffer keeps
+            // its capacity across requests, so one read may bring it all.
+            if head.raw_len > max_bytes {
+                return Err(HeadError::TooLarge);
+            }
             return Ok(Some(head));
         }
         if buf.len() >= max_bytes {
@@ -131,6 +138,7 @@ impl RequestHead {
         let mut close = false;
         let mut conn_upgrade = false;
         let mut upgrade_ws = false;
+        let mut expect_continue = false;
         for h in req.headers.iter() {
             if h.name.eq_ignore_ascii_case("proxy-authorization") {
                 if auth.is_none() {
@@ -154,6 +162,8 @@ impl RequestHead {
             } else if h.name.eq_ignore_ascii_case("connection") {
                 close |= contains_token(h.value, "close");
                 conn_upgrade |= contains_token(h.value, "upgrade");
+            } else if h.name.eq_ignore_ascii_case("expect") {
+                expect_continue |= is_100_continue(h.value);
             } else if h.name.eq_ignore_ascii_case("upgrade") {
                 upgrade_ws |= contains_token(h.value, "websocket");
             }
@@ -172,6 +182,7 @@ impl RequestHead {
             chunked,
             close,
             upgrade: conn_upgrade && upgrade_ws,
+            expect_continue,
         })
     }
 }
@@ -206,6 +217,11 @@ fn span_of(buf: &[u8], s: &[u8]) -> Span {
         start,
         end: start + s.len(),
     }
+}
+
+/// `Expect: 100-continue` (the only expectation defined, RFC 9110 §10.1.1).
+pub(crate) fn is_100_continue(value: &[u8]) -> bool {
+    value.trim_ascii().eq_ignore_ascii_case(b"100-continue")
 }
 
 pub(super) fn contains_token(value: &[u8], token: &str) -> bool {
@@ -397,6 +413,7 @@ mod tests {
             chunked: false,
             close: false,
             upgrade: false,
+            expect_continue: false,
         }
     }
 
@@ -601,6 +618,35 @@ mod tests {
         assert_eq!(
             text,
             "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\nConnection: Upgrade\r\n\r\n"
+        );
+    }
+    #[test]
+    fn expect_continue_is_parsed_with_the_head() {
+        assert!(head_of(b"POST http://h/ HTTP/1.1\r\nHost: h\r\neXpEcT:  100-CoNtInUe \r\nContent-Length: 1\r\n\r\n").expect_continue);
+        assert!(!head_of(b"GET http://h/ HTTP/1.1\r\nHost: h\r\n\r\n").expect_continue);
+        assert!(
+            !head_of(b"POST http://h/ HTTP/1.1\r\nHost: h\r\nExpect: something-else\r\n\r\n")
+                .expect_continue
+        );
+    }
+
+    #[tokio::test]
+    async fn head_over_the_cap_is_refused_even_in_one_read() {
+        use tokio::io::AsyncWriteExt;
+        let line = format!(
+            "GET http://h/{} HTTP/1.1\r\nHost: h\r\n\r\n",
+            "p".repeat(70_000)
+        );
+        let (mut client, mut server) = tokio::io::duplex(256 * 1024);
+        client.write_all(line.as_bytes()).await.unwrap();
+        // A connection buffer that kept its capacity from earlier requests.
+        let mut buf = Vec::with_capacity(128 * 1024);
+        let secs = Duration::from_secs(1);
+        let r = read_head(&mut server, &mut buf, 65_536, secs, secs).await;
+        assert!(
+            matches!(r, Err(HeadError::TooLarge)),
+            "{:?}",
+            r.map(|h| h.map(|h| h.raw_len))
         );
     }
 }

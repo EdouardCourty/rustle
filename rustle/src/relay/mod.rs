@@ -23,9 +23,12 @@ pub(crate) use chunked::chunk_size;
 pub use chunked::chunked;
 pub use splice::degraded_pipes;
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::AsyncWrite;
 use tokio::time::Instant;
 
 use crate::stream::ClientStream;
@@ -175,10 +178,82 @@ pub async fn response<C: ClientStream>(
     adaptive::response(up, client, remaining, idle).await
 }
 
+/// Writer that resets `timer` on every write that moves bytes: an upload
+/// in progress keeps the shared deadline of a concurrent response read
+/// alive (see [`IdleTimer::pair`]).
+pub(crate) struct ProgressWriter<W> {
+    inner: W,
+    timer: IdleTimer,
+}
+
+impl<W> ProgressWriter<W> {
+    pub(crate) fn new(inner: W, timer: IdleTimer) -> Self {
+        Self { inner, timer }
+    }
+
+    fn track(&mut self, result: Poll<std::io::Result<usize>>) -> Poll<std::io::Result<usize>> {
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            self.timer.reset();
+        }
+        result
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for ProgressWriter<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, data);
+        self.track(result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.track(result)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn progress_writer_preserves_vectored_writes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (writer, _) = listener.accept().await.unwrap();
+        let mut writer = ProgressWriter::new(writer, IdleTimer::new(Duration::from_secs(1)));
+        assert!(tokio::io::AsyncWrite::is_write_vectored(&writer));
+        let bufs = [
+            std::io::IoSlice::new(b"head"),
+            std::io::IoSlice::new(b"body"),
+        ];
+        assert_eq!(writer.write_vectored(&bufs).await.unwrap(), 8);
+        let mut received = [0; 8];
+        reader.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"headbody");
+    }
 
     /// End-to-end tunnel relay check: two TCP pairs, relay between the two
     /// server-side sockets, push bytes through, verify integrity and that

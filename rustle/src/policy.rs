@@ -109,17 +109,85 @@ pub fn is_non_public(ip: IpAddr) -> bool {
     }
 }
 
+/// A hostname rule: an exact name or a `*.domain` wildcard (subdomains
+/// only, not the domain itself). Stored lowercase, without trailing dot.
+#[derive(Debug, Clone)]
+enum HostPattern {
+    Exact(String),
+    Suffix(String),
+}
+
+impl HostPattern {
+    fn parse(pattern: &str) -> anyhow::Result<Self> {
+        let trimmed = pattern.strip_suffix('.').unwrap_or(pattern);
+        let (wildcard, name) = match trimmed.strip_prefix("*.") {
+            Some(name) => (true, name),
+            None => (false, trimmed),
+        };
+        anyhow::ensure!(valid_dns_name(name), "invalid hostname pattern {pattern}");
+        anyhow::ensure!(
+            name.parse::<IpAddr>().is_err(),
+            "hostname pattern must not be an IP: {pattern}"
+        );
+        let name = name.to_ascii_lowercase();
+        Ok(if wildcard {
+            Self::Suffix(name)
+        } else {
+            Self::Exact(name)
+        })
+    }
+
+    /// `host` has no trailing dot; compared case-insensitively.
+    fn matches(&self, host: &str) -> bool {
+        match self {
+            Self::Exact(name) => host.eq_ignore_ascii_case(name),
+            Self::Suffix(suffix) => {
+                let host = host.as_bytes();
+                let Some(dot) = host.len().checked_sub(suffix.len() + 1) else {
+                    return false;
+                };
+                dot > 0
+                    && host[dot] == b'.'
+                    && host[dot + 1..].eq_ignore_ascii_case(suffix.as_bytes())
+            }
+        }
+    }
+}
+
+/// ASCII DNS name: 1–253 bytes, labels of 1–63 alphanumerics or `-`, no
+/// label starting or ending with `-`.
+fn valid_dns_name(name: &str) -> bool {
+    let valid_label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    !name.is_empty() && name.len() <= 253 && name.split('.').all(valid_label)
+}
+
+fn parse_host_patterns(patterns: &[String]) -> anyhow::Result<Vec<HostPattern>> {
+    patterns.iter().map(|p| HostPattern::parse(p)).collect()
+}
+
 /// Where the proxy may connect to.
 #[derive(Debug, Clone, Default)]
 pub struct DestPolicy {
     block_private: bool,
     deny: Vec<Cidr>,
     allowed_ports: Vec<u16>,
+    allowed_hosts: Vec<HostPattern>,
+    denied_hosts: Vec<HostPattern>,
 }
 
 impl DestPolicy {
     pub fn from_config(cfg: &Config) -> anyhow::Result<Self> {
         Ok(Self {
+            allowed_hosts: parse_host_patterns(&cfg.filter.allowed_hosts)?,
+            denied_hosts: parse_host_patterns(&cfg.filter.denied_hosts)?,
             block_private: cfg.filter.block_private,
             deny: cfg
                 .filter
@@ -129,6 +197,21 @@ impl DestPolicy {
                 .collect::<anyhow::Result<_>>()?,
             allowed_ports: cfg.filter.allowed_ports.clone(),
         })
+    }
+
+    /// Hostname rules on the requested name (literal IPs are left to the
+    /// address policy). A denied name wins over an allowed one.
+    pub fn host_allowed(&self, host: &str) -> bool {
+        if self.allowed_hosts.is_empty() && self.denied_hosts.is_empty() {
+            return true;
+        }
+        if host.parse::<IpAddr>().is_ok() {
+            return true;
+        }
+        let host = host.strip_suffix('.').unwrap_or(host);
+        let matches = |p: &HostPattern| p.matches(host);
+        !self.denied_hosts.iter().any(matches)
+            && (self.allowed_hosts.is_empty() || self.allowed_hosts.iter().any(matches))
     }
 
     /// Port allowlist (empty = every port).
@@ -413,5 +496,49 @@ mod tests {
             l.fail(ip("198.51.100.1"));
         }
         assert!(!l.banned(ip("198.51.100.1")));
+    }
+
+    #[test]
+    fn hostname_rules() {
+        let mut cfg = Config::default();
+        assert!(
+            DestPolicy::from_config(&cfg)
+                .unwrap()
+                .host_allowed("unrestricted.test")
+        );
+        cfg.filter.allowed_hosts = vec!["EXAMPLE.com.".into(), "*.example.com".into()];
+        cfg.filter.denied_hosts = vec!["blocked.example.com".into()];
+        let p = DestPolicy::from_config(&cfg).unwrap();
+        for host in [
+            "example.com",
+            "EXAMPLE.COM.",
+            "a.example.com",
+            "deep.a.example.com",
+            "127.0.0.1",
+            "::1",
+        ] {
+            assert!(p.host_allowed(host), "{host}");
+        }
+        for host in ["blocked.example.com", "other.com", "badexample.com"] {
+            assert!(!p.host_allowed(host), "{host}");
+        }
+        cfg.filter.allowed_hosts = vec!["*.example.com".into()];
+        assert!(
+            !DestPolicy::from_config(&cfg)
+                .unwrap()
+                .host_allowed("example.com")
+        );
+        for pattern in [
+            "*",
+            "a..com",
+            "-a.com",
+            "127.0.0.1",
+            "a/b",
+            "é.com",
+            "example.com..",
+        ] {
+            cfg.filter.allowed_hosts = vec![pattern.into()];
+            assert!(DestPolicy::from_config(&cfg).is_err(), "{pattern}");
+        }
     }
 }
