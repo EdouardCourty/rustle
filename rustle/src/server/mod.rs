@@ -20,8 +20,9 @@ use anyhow::Context;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::accesslog::{AccessLog, Refusal};
+use crate::accesslog::AccessLog;
 use crate::config::Config;
+use crate::policy::Refusal;
 use crate::proxy;
 use crate::upstream::UpstreamPool;
 
@@ -423,16 +424,13 @@ async fn run_shard(
             }
         };
         let ip = peer.ip();
-        // Client allowlist: outsiders are closed before any byte is read.
-        if !live.clients.allows(ip) {
-            tracing::debug!(%ip, "client not in allow_clients, closed");
-            shared.log.refused(ip, Refusal::Allowlist);
-            continue;
-        }
-        // Banned for repeated wrong keys: closed before any byte is read
-        // (lock-free while nobody failed).
-        if live.limiter.banned(ip) {
-            shared.log.refused(ip, Refusal::Banned);
+        // Client gate (allowlist, bans): refused clients are closed
+        // before any byte is read.
+        if let Err(why) = live.clients.check(ip) {
+            if why == Refusal::Allowlist {
+                tracing::debug!(%ip, "client not in allow_clients, closed");
+            }
+            shared.log.refused(ip, why);
             continue;
         }
 

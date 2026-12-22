@@ -32,6 +32,8 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Context;
 use serde::Deserialize;
 
+use crate::policy::Refusal;
+
 /// Which events are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -80,8 +82,8 @@ const TICK: Duration = Duration::from_millis(200);
 #[derive(Default)]
 struct Counters {
     dropped: AtomicU64,
-    refused_allowlist: AtomicU64,
-    refused_banned: AtomicU64,
+    /// Accept refusals per reason, indexed by `Refusal as usize`.
+    refused: [AtomicU64; Refusal::ALL.len()],
     last_refused: Mutex<Option<IpAddr>>,
     reopen: AtomicBool,
 }
@@ -91,13 +93,6 @@ pub struct AccessLog {
     target: TargetMode,
     tx: Option<SyncSender<Vec<u8>>>,
     counters: Arc<Counters>,
-}
-
-/// Why a connection was refused at accept.
-#[derive(Clone, Copy)]
-pub enum Refusal {
-    Allowlist,
-    Banned,
 }
 
 impl AccessLog {
@@ -211,10 +206,7 @@ impl AccessLog {
         if !self.errors() {
             return;
         }
-        match why {
-            Refusal::Allowlist => self.counters.refused_allowlist.fetch_add(1, Relaxed),
-            Refusal::Banned => self.counters.refused_banned.fetch_add(1, Relaxed),
-        };
+        self.counters.refused[why as usize].fetch_add(1, Relaxed);
         if let Ok(mut l) = self.counters.last_refused.lock() {
             *l = Some(ip);
         }
@@ -320,10 +312,8 @@ fn writer(
 /// Aggregated refusals and dropped lines since the last summary.
 fn summaries(out: &mut impl std::io::Write, c: &Counters) {
     let last = c.last_refused.lock().ok().and_then(|l| *l);
-    for (reason, n) in [
-        ("allowlist", c.refused_allowlist.swap(0, Relaxed)),
-        ("banned", c.refused_banned.swap(0, Relaxed)),
-    ] {
+    for why in Refusal::ALL {
+        let (reason, n) = (why.reason(), c.refused[why as usize].swap(0, Relaxed));
         if n > 0 {
             let mut b = Vec::with_capacity(96);
             rfc3339(&mut b, SystemTime::now());
